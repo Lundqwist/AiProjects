@@ -690,6 +690,31 @@ project there. It took the whole day: 28 chain runs from about 09:00 to 22:00.
 product from nothing: every phase brings out a new weak point, and a run costs 30 to 90 minutes. The false PASSes
 (1a2, 1a3) are why every job still needs your review. Phases left: 2a to 7a.
 
+## Day 8: code graph for the Scout and Checker, measured (2026-12-02)
+
+Design `docs/superpowers/specs/2026-12-02-coding-team-graph-design.md`, plan in `docs/superpowers/plans/`.
+`app/team/graph.py` wraps the code-review-graph CLI (setting `team_graph`); the Scout gets callers and tests of
+the functions a step touches, the Checker the change's blast radius (caller files with the leftover file budget),
+the Builder the Checker's graph section on FIX rounds. Two bigger golden jobs (above `SMALL_REPO`) were added:
+`web-03-wowcharacters-chapter-retry` and `lua-03-favoriteitems-greyed-buttons`. Also fixed on the way: the android
+pack in folders with spaces, an Ollama `ResponseError` no longer crashes a team job, a bake-off run error no longer
+ends the bake-off.
+
+Bake-off, all ten jobs x3, `qwen3-coder:30b`, Checker `qwen3:8b`:
+
+| Graph | android-01 | android-02 | lua-01 | lua-02 | lua-03 (big) | tizen-01 | tizen-02 | web-01 | web-02 | web-03 (big) | Passed | False FIX | Time |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| off | 0/3 | 1/3 | 2/3 | 3/3 | 0/3 | 0/3 | 3/3 | 3/3 | 1/3 | 0/3 | **13/30** | 0 | 259 min |
+| on | 0/3 | 1/3 | 0/3 | 3/3 | 0/3 | 0/3 | 2/3 | 3/3 | 1/3 | 1/3 | **11/30** | 1 | 286 min (+10 %) |
+
+The graph did run in the on arm (39 Scout and 18 Checker "code graph:" lines in the job logs, none skipped).
+Decision rule (+2 correct, no more false FIX, at most ~20 % slower): **not met**. On the bigger jobs it got one
+web-03 run right that graph-off didn't (1/3 vs 0/3), but lost two lua-01 runs and one ticker run; the difference
+is within the 1-2 run swings seen before. So `team_graph` stays **off** by default; the code stays in, so it can
+be tried again with a stronger Checker. Not done because the rule wasn't met: the DropShipV1 phase 2a check.
+Next (Part B, own design): Serena language servers for the Builder; the failures left are mostly edge cases a
+reading Checker passes, not missed callers.
+
 ## START HERE FIRST
 
 **Day 1 is done** (2026-11-25): context overflow and file parser fixed, Git for Windows installed, two web golden
@@ -766,3 +791,6 @@ CLI is about to use).
 
 **Day 7's real task was tried and stopped** (2026-11-26; see Day 7b): DropShipV1, a site built from nothing, 5 of
 13 phases done. Next, if picked up: a small real change to existing code, which is where the team is strong.
+
+**Day 8 (code graph) was measured and stays off** (2026-12-02; see Day 8): 11 of 30 with it, 13 of 30
+without. Branch `coding-team-graph`, not merged into master.
