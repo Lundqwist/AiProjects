@@ -199,7 +199,7 @@ try:
           txt.startswith(checker.GRAPH_HEADER) and txt.count("calls shipping") == 15 and txt.count("test/t") == 10
           and len(txt) <= 2500 and "Tests that cover it: test/t0.js" in txt, txt[:300])
     check("graph_section: extra files are the callers' files, once each, never a changed file",
-          extra == ["src/u0.js", "src/u1.js", "src/u2.js"] or set(extra) == {"src/u0.js", "src/u1.js", "src/u2.js"}, str(extra))
+          sorted(extra) == ["src/u0.js", "src/u1.js", "src/u2.js"], str(extra))
     _gcalls.clear()
     check("graph_section: README and test only -> nothing, and the graph isn't touched",
           checker.graph_section(_gs, src, ["README.md"]) == ("", []) and checker.graph_section(_gs, src, ["test/x.test.js"]) == ("", [])
@@ -208,12 +208,13 @@ try:
     check("graph_section: graph off -> nothing", checker.graph_section(_go, src, ["src/cart.js"]) == ("", []) and _gcalls == [])
     graph.impact = lambda s, repo, files, log=None: graph.Impact(callers=[(graph.Use("src/a.js", "f", 3), "g")], tests=[])
     txt, extra = checker.graph_section(_gs, src, ["src/cart.js"])
-    check("graph_section: no tests -> 'none found'", txt.endswith("Tests that cover it: none found") and "- f (src/a.js:3) calls g" in txt, txt)
+    check("graph_section: the context-only note closes the section, within the cap", txt.splitlines()[-1].startswith("Context only:") and len(txt) <= 2500)
+    check("graph_section: no tests -> 'none found'", txt.endswith("Tests that cover it: none found\n" + checker.GRAPH_NOTE) and "- f (src/a.js:3) calls g" in txt, txt)
     graph.impact = lambda s, repo, files, log=None: graph.Impact()
     lg3: list[str] = []
     check("graph_section: nothing found -> nothing, one log line",
           checker.graph_section(_gs, src, ["src/cart.js"], log=lg3.append) == ("", [])
-          and lg3 == ["code graph: 0 callers, 0 tests for the Checker"], str(lg3))
+          and lg3 == [], str(lg3))
     graph.ensure = lambda s, repo, log=None: False
     check("graph_section: graph not usable -> nothing", checker.graph_section(_gs, src, ["src/cart.js"]) == ("", []))
 finally:
@@ -486,10 +487,57 @@ finally:
 _p = seen_g[0] if seen_g else ""
 check("check(): the graph section comes after the diff, the caller's file is read whole, the Verdict carries it",
       "- total (src/user.js:2) calls sum" in _p and _p.index("```\n\n" + checker.GRAPH_HEADER) < _p.index("- total (src/user.js")
-      and "--- src/user.js ---" in _p and vg.graph.endswith("Tests that cover it: none found")
+      and "--- src/user.js ---" in _p and vg.graph.endswith("Tests that cover it: none found\n" + checker.GRAPH_NOTE)
       and vg.fix_text().endswith(vg.graph), _p[-800:])
 check("check(): graph off -> no section in the prompt, nothing on the Verdict",
       len(seen_g) == 2 and "code graph" not in seen_g[1] and vo.graph == "" and "code graph" not in vo.fix_text())
+
+# a big repository: graph files get only the budget the step's own reference files leave
+(job.repo / "src" / "named.js").write_text("".join(f"// named helper line {n:04d} padding padding\n" for n in range(400)), encoding="utf-8")
+(job.repo / "src" / "a_caller.js").write_text("".join(f"// caller line {n:04d} padding padding padding\n" for n in range(400)), encoding="utf-8")
+(job.repo / "src" / "z_small.js").write_text("const { sum } = require('./sum');\nexports.z = () => sum(1, 2);\n", encoding="utf-8")
+jobs.git(job.repo, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+jobs.git(job.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "big repo files")
+(job.repo / "src" / "sum.js").write_text("exports.sum = (a = 0, b = 0) => a + b; // big repo step\n", encoding="utf-8")
+jobs.git(job.repo, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+jobs.git(job.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "big repo step")
+graph.available = lambda s_: True
+graph.ensure = lambda s_, repo, log=None: True
+graph.impact = lambda s_, repo, files, log=None: graph.Impact(callers=[(graph.Use("src/a_caller.js", "bigcaller", 1), "sum"),
+                                                                        (graph.Use("src/z_small.js", "z", 2), "sum")], tests=[])
+seen_b: list[str] = []
+wb_ai.ask = lambda s_, m, **k: (seen_b.append(m[-1]["content"]),
+                                wb_ai.Answer("R1: DONE - ok\nVERDICT: PASS", "checker", "here"))[1]
+try:
+    big_head = jobs.git(job.repo, "rev-parse", "HEAD~1")
+    from team import builder as _bld
+    _size = sum((job.repo / f).stat().st_size for f in _bld.repo_files(job.repo))
+    checker.check(sg, job, "change src/named.js too", ["sum adds"], big_head)
+    sg.team_graph = False
+    graph.available = _greal[0]
+    checker.check(sg, job, "change src/named.js too", ["sum adds"], big_head)
+finally:
+    wb_ai.ask = real_ask
+    graph.available, graph.ensure, graph.impact = _greal
+    sg.team_graph = True
+_b = seen_b[0] if seen_b else ""
+check("big repo: the fixture really is above the small-repository limit", _size > _bld.SMALL_REPO, str(_size))
+check("big repo: a file the step names stays, a graph file that fits joins, one that doesn't fit is left out",
+      "--- src/named.js ---" in _b and "--- src/z_small.js ---" in _b and "--- src/a_caller.js (left out: too long) ---" in _b,
+      "\n".join(l for l in _b.splitlines() if l.startswith("---")))
+check("big repo: without the graph the same step shows the named file and no caller files",
+      "--- src/named.js ---" in seen_b[1] and "src/z_small.js" not in seen_b[1] and "src/a_caller.js" not in seen_b[1])
+
+# the graph section failing can't fail the check
+graph.available = lambda s_: True
+graph.ensure = lambda s_, repo, log=None: (_ for _ in ()).throw(RuntimeError("boom"))
+wb_ai.ask = lambda s_, m, **k: wb_ai.Answer("R1: DONE - ok\nVERDICT: PASS", "checker", "here")
+try:
+    vb = checker.check(sg, job, "x", ["sum adds"], big_head)
+finally:
+    wb_ai.ask = real_ask
+    graph.available, graph.ensure, graph.impact = _greal
+check("graph_section raising: the check goes on without a section", vb.verdict == "PASS" and vb.graph == "", f"{vb.verdict} {vb.graph!r}")
 
 ref = TMP / "ref"
 (ref / "src" / "Controllers").mkdir(parents=True)

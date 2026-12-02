@@ -27,6 +27,7 @@ FILES_CHARS = 30000
 MAX_FIX = 15
 DIFF_CHARS = 20000
 GRAPH_CHARS = 2500
+GRAPH_NOTE = "Context only: judge this step's requirements; ask for changes here only if this step broke them."
 GRAPH_HEADER = "Code outside this step that uses what it changed (from the code graph; it can miss some):"
 CODE_EXT = set(scout.OUTLINE)   # the file kinds the code graph reads
 
@@ -102,10 +103,10 @@ def graph_section(s: Settings, repo: Path, files: list[str], log=None) -> tuple[
         return "", []
     im = graph.impact(s, repo, code, log)
     callers, tests = im.callers[:graph.MAX_CALLERS], im.tests[:graph.MAX_TESTS]
-    if log is not None:
-        log(f"code graph: {len(callers)} callers, {len(tests)} tests for the Checker")
     if not callers and not tests:
         return "", []
+    if log is not None:
+        log(f"code graph: {len(callers)} callers, {len(tests)} tests for the Checker")
     tail = "Tests that cover it: "
     tests_line = tail + (", ".join(tests) if tests else "none found")
     while len(tests_line) > GRAPH_CHARS // 2 and len(tests) > 1:   # the callers keep room
@@ -114,15 +115,15 @@ def graph_section(s: Settings, repo: Path, files: list[str], log=None) -> tuple[
     text, shown = GRAPH_HEADER, []
     for use, name in callers:
         line = f"- {use} calls {name}"
-        if len(text) + 1 + len(line) + 1 + len(tests_line) > GRAPH_CHARS:
+        if len(text) + 1 + len(line) + 1 + len(tests_line) + 1 + len(GRAPH_NOTE) > GRAPH_CHARS:
             break
         text += "\n" + line
         shown.append(use.file)
     extra = [f for f in dict.fromkeys(shown) if f not in code and (repo / f).is_file()]
-    return text + "\n" + tests_line, extra
+    return text + "\n" + tests_line + "\n" + GRAPH_NOTE, extra
 
 
-def files_text(repo: Path, files: list[str]) -> str:
+def files_text(repo: Path, files: list[str], limit: int = FILES_CHARS) -> str:
     """Changed files whole, code before tests, with line numbers (the FIX list points at lines)."""
     order = sorted(files, key=lambda f: (edits.looks_like_test(f), f))
     parts, total = [], 0
@@ -136,7 +137,7 @@ def files_text(repo: Path, files: list[str]) -> str:
         except (UnicodeDecodeError, OSError):
             continue
         body = "\n".join(f"{n:>4}| {ln}" for n, ln in enumerate(lines, 1))
-        if total + len(body) > FILES_CHARS:
+        if total + len(body) > limit:
             parts.append(f"--- {rel} (left out: too long) ---")
             continue
         parts.append(f"--- {rel} ---\n{body}")
@@ -208,7 +209,7 @@ def check(s: Settings, job: jobs.Job, step: str, requirements: list[str], since:
     card = job.card()
     stack = (card.stack or ", ".join(runner.detect(repo)) or "web").split(",")[0].strip()
     notes = runner.pack_notes(stack)
-    files = changed_files(repo, since)
+    files = diff_files = changed_files(repo, since)
     if not files:
         # nothing changed (the Builder says the code already does it): judge the code it points at, and the
         # Scout's files. Day 7: with an empty diff the Checker saw no code at all and said "missing" three rounds
@@ -218,10 +219,20 @@ def check(s: Settings, job: jobs.Job, step: str, requirements: list[str], since:
         files += [f for f in (context_files or []) if f not in files and (repo / f).exists()]
     reqs = "\n".join(f"R{i}. {r}" for i, r in enumerate(requirements, 1)) or "(none listed: judge against the step)"
     reference = reference_files(repo, files, step + "\n" + reqs)
-    graph_text, diff_files = "", changed_files(repo, since)
+    graph_text, graph_files = "", []
     if diff_files:   # not for a step that changed nothing
-        graph_text, graph_files = graph_section(s, repo, diff_files, log=lambda t: job.log(t))
-        reference += [f for f in graph_files if f not in reference and f not in files]
+        try:
+            graph_text, graph_files = graph_section(s, repo, diff_files, log=lambda t: job.log(t))
+        except Exception as e:   # extra context only: never fails the check
+            job.log(f"code graph: the Checker's section failed ({e})")
+            graph_text, graph_files = "", []
+    reference_text = files_text(repo, reference) if reference else ""
+    # the graph's files get only what the step's own reference files left of the budget (Day 7: a file the step
+    # names must not be pushed out by a caller)
+    graph_files = [f for f in graph_files if f not in reference and f not in files]
+    left = FILES_CHARS - len(reference_text)
+    graph_part = files_text(repo, graph_files, left) if graph_files and left > 0 else ""
+    reference_text = "\n\n".join(x for x in (reference_text, graph_part) if x)
     request = job.request()
     user = (f"Job: {card.title}\n" + (f"Goal: {card.goal}\n" if card.goal else "")
             + (f"\nFor reference only, the job's whole request (names and details come from it; the rest of it is "
@@ -234,12 +245,12 @@ def check(s: Settings, job: jobs.Job, step: str, requirements: list[str], since:
             + (graph_text + "\n\n" if graph_text else "")
             + ("The step changed no code: the Builder says the code already does it"
                + (f" ({already_done})" if already_done else "") + ". Judge the code as it is now.\n\n"
-               if not changed_files(repo, since) else "")
-            + f"The {'changed ' if changed_files(repo, since) else ''}files as they are now (line numbers on the "
+               if not diff_files else "")
+            + f"The {'changed ' if diff_files else ''}files as they are now (line numbers on the "
               f"left):\n\n{files_text(repo, files)}"
             + (f"\n\nOther files of the repository, unchanged by this step (for reference: what they already do "
-               f"counts, so never ask for something one of them already has):\n\n{files_text(repo, reference)}"
-               if reference else ""))
+               f"counts, so never ask for something one of them already has):\n\n{reference_text}"
+               if reference_text else ""))
     probe = None
     probe_state = probe_state if probe_state is not None else {}
     if getattr(s, "team_probes", True) and requirements:
