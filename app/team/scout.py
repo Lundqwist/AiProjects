@@ -200,8 +200,10 @@ def add_uses(s: Settings, pack: ContextPack, repo: Path, log: Callable[[str], No
         tests = graph.tests_for(s, repo, rel, name, log)[:graph.MAX_TESTS]
         n_callers += len(callers)
         n_tests += len(tests)
-        pack.uses.append(f"{rel} {name} (line {line}): called by "
-                         + (", ".join(str(u) for u in callers) or "none found")
+        if not callers and not tests:
+            continue   # the graph knows nothing about it: a line saying so is noise (and misleads)
+        pack.uses.append(f"{rel} {name} (line {line}): "
+                         + ("called by " + ", ".join(str(u) for u in callers) if callers else "no callers found")
                          + "; tests: " + (", ".join(tests) or "none found"))
     if log is not None:
         log(f"code graph: {n_callers} callers, {n_tests} tests for the Scout")

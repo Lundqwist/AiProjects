@@ -119,6 +119,23 @@ try:
     check("uses_section: no line fits -> empty", scout.uses_section(["x" * 3000]) == "")
     check("for_prompt: no heading over an empty section",
           "code graph" not in scout.ContextPack(requirements=["x"], files=["a"], uses=["x" * 3000]).for_prompt())
+    graph.ensure = lambda s, repo, log=None: True
+    pl = [{"requirement": 1, "file": "src/cart.js", "where": "shipping (line 3)"}]
+    for label, cs, ts, want in (
+            ("nothing known", [], [], None),
+            ("callers, no tests", [graph.Use("src/a.js", "caller", 7)], [],
+             "src/cart.js shipping (line 3): called by caller (src/a.js:7); tests: none found"),
+            ("tests, no callers", [], ["test/x.js"],
+             "src/cart.js shipping (line 3): no callers found; tests: test/x.js")):
+        graph.callers = lambda s, repo, file, name, log=None, cs=cs: cs
+        graph.tests_for = lambda s, repo, file, name, log=None, ts=ts: ts
+        lg3: list[str] = []
+        q = scout.ContextPack(requirements=["x"], files=["src/cart.js"], places=[dict(d) for d in pl])
+        scout.add_uses(sf, q, src, log=lg3.append)
+        check(f"add_uses: {label}", q.uses == ([want] if want else []), str(q.uses))
+        check(f"add_uses: {label}: log line stays", len(lg3) == 1 and lg3[0].startswith("code graph:"), str(lg3))
+        if want is None:
+            check("add_uses: nothing known -> no section", "code graph" not in q.for_prompt())
     graph.ensure = lambda s, repo, log=None: False
     off = scout.ContextPack(requirements=["x"], files=["src/cart.js"],
                             places=[{"requirement": 1, "file": "src/cart.js", "where": "shipping (line 3)"}])
