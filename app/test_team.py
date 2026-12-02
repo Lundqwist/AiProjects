@@ -208,6 +208,18 @@ check("android tests run offline, with every failed test printed",
 check("android restore asks first, and is the only action without --offline",
       all(s.ask and "--offline" not in s.command for s in runner.plan(droid, "restore")))
 
+# a job folder with a space in its name (D:\AI Workshop\...): a fake gradlew.bat proves the path arrives intact
+spaced = TMP / "android space test" / "repo"
+(spaced / "app").mkdir(parents=True)
+(spaced / "settings.gradle.kts").write_text('include(":app")\n', encoding="utf-8")
+(spaced / "gradlew.bat").write_text("@echo off\r\necho GRADLEW-RAN %*\r\n", encoding="utf-8")
+(spaced / "app" / "src" / "test" / "java").mkdir(parents=True)
+(spaced / "app" / "src" / "test" / "java" / "ATest.java").write_text("class ATest {}\n", encoding="utf-8")
+for act, word in (("build", "assembleDebug"), ("test", "testDebugUnitTest")):
+    res = runner.run_step(spaced, runner.plan(spaced, act)[0])
+    check(f"android {act} reaches gradlew.bat in a folder with a space in its path",
+          res.ok and "GRADLEW-RAN" in res.output and word in res.output, res.output[:200])
+
 # ---- templates ----------------------------------------------------------------------------------
 
 from team import scaffold  # noqa: E402
