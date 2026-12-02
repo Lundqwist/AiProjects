@@ -1,0 +1,189 @@
+"""The code graph: who calls a function, and which tests cover it (wraps the code-review-graph command).
+
+Extra context for the Scout and the Checker, never a requirement. A missing program, a time-out, a failing
+command or an answer that isn't JSON gives an empty result and one log line starting "code graph:"; nothing
+raises. Paths come back relative to the repository, with forward slashes. The graph lives in the job repo's
+`.code-review-graph\\` folder, which is added to `.git\\info\\exclude` so it never reaches a commit.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from . import runner
+
+BUILD_TIMEOUT, UPDATE_TIMEOUT, QUERY_TIMEOUT = 120, 60, 20   # seconds
+MAX_CALLERS, MAX_TESTS = 15, 10
+FOLDER = ".code-review-graph"
+LogFn = Callable[[str], None] | None
+_logged: set[tuple[str, str]] = set()   # (repo, reason): "not available" is said once per process
+
+
+@dataclass(frozen=True)
+class Use:
+    file: str
+    name: str
+    line: int
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.file}:{self.line})"
+
+
+@dataclass
+class Impact:
+    callers: list[tuple[Use, str]] = field(default_factory=list)   # (caller, the changed function it calls)
+    tests: list[str] = field(default_factory=list)                 # repo-relative test files
+
+
+def executable(s) -> Path | None:
+    cmd = (s.team_graph_cmd or "").strip()
+    p = Path(cmd) if cmd else Path(os.path.expanduser("~")) / ".local" / "bin" / "code-review-graph.exe"
+    return p if p.is_file() else None
+
+
+def available(s) -> bool:
+    return bool(s.team_graph) and executable(s) is not None
+
+
+def _say(log: LogFn, repo: Path, reason: str, once: bool = False) -> None:
+    if log is None:
+        return
+    if once:
+        key = (str(repo), reason)
+        if key in _logged:
+            return
+        _logged.add(key)
+    log(f"code graph: {reason}")
+
+
+def _run(s, repo: Path, args: list[str], timeout: int, log: LogFn):
+    """The command's answer as parsed JSON (or {} for a build/update that prints text); None on any failure."""
+    exe = executable(s)
+    if not s.team_graph:
+        return None
+    if exe is None:
+        _say(log, repo, "not available (command not found)", once=True)
+        return None
+    try:
+        r = subprocess.run([str(exe), *args], cwd=str(repo), env=runner.clean_env(), capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                           creationflags=runner.NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        _say(log, repo, f"{args[0]} timed out after {timeout} s")
+        return None
+    except OSError as e:
+        _say(log, repo, f"{args[0]} could not start ({e})")
+        return None
+    if r.returncode != 0:
+        _say(log, repo, f"{args[0]} failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[-200:]}")
+        return None
+    if args[0] in ("build", "update"):
+        return {}
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        _say(log, repo, f"{args[0]} gave no readable JSON")
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _exclude(repo: Path) -> None:
+    info = repo / ".git" / "info"
+    if not info.parent.is_dir():
+        return
+    try:
+        info.mkdir(exist_ok=True)
+        f = info / "exclude"
+        text = f.read_text(encoding="utf-8") if f.exists() else ""
+        if FOLDER + "/" not in text.splitlines():
+            f.write_text(text + ("" if not text or text.endswith("\n") else "\n") + FOLDER + "/\n",
+                         encoding="utf-8")
+    except OSError:
+        pass
+
+
+def ensure(s, repo: Path, log: LogFn = None) -> bool:
+    """Builds the graph (or updates it); True when it can be asked."""
+    if not s.team_graph:
+        return False
+    repo = Path(repo)
+    if executable(s) is None:
+        _say(log, repo, "not available (command not found)", once=True)
+        return False
+    _exclude(repo)
+    if (repo / FOLDER).exists():
+        data = _run(s, repo, ["update", "--repo", str(repo)], UPDATE_TIMEOUT, log)
+    else:
+        data = _run(s, repo, ["build", "-q", "--repo", str(repo)], BUILD_TIMEOUT, log)
+    return data is not None
+
+
+def _rel(repo: Path, p: str) -> str | None:
+    try:
+        return Path(p).resolve().relative_to(repo.resolve()).as_posix()
+    except (ValueError, OSError):
+        return None
+
+
+def _query(s, repo: Path, pattern: str, file: str, name: str, log: LogFn) -> list[dict]:
+    target = f"{(Path(repo) / file).resolve().as_posix()}::{name}"
+    data = _run(s, Path(repo), ["query", pattern, target, "--repo", str(repo)], QUERY_TIMEOUT, log)
+    res = (data or {}).get("results")
+    return [r for r in res if isinstance(r, dict)] if isinstance(res, list) else []
+
+
+def callers(s, repo: Path, file: str, name: str, log: LogFn = None) -> list[Use]:
+    repo, out = Path(repo), []
+    for r in _query(s, repo, "callers_of", file, name, log):
+        rel = _rel(repo, str(r.get("file_path", "")))
+        if rel is None or r.get("is_test"):
+            continue
+        u = Use(rel, str(r.get("name", "")), int(r.get("line_start") or 0))
+        if u not in out:
+            out.append(u)
+    return out[:MAX_CALLERS]
+
+
+def tests_for(s, repo: Path, file: str, name: str, log: LogFn = None) -> list[str]:
+    repo, out = Path(repo), []
+    for r in _query(s, repo, "tests_for", file, name, log):
+        rel = _rel(repo, str(r.get("file_path", "")))
+        if rel is not None and rel not in out:
+            out.append(rel)
+    return out[:MAX_TESTS]
+
+
+def impact(s, repo: Path, files: list[str], log: LogFn = None) -> Impact:
+    """Functions outside `files` that call into them, and the test files that reach them."""
+    repo, res = Path(repo), Impact()
+    if not files:
+        return res
+    data = _run(s, repo, ["impact", "--files", *files, "--detail-level", "standard", "--repo", str(repo)],
+                QUERY_TIMEOUT, log)
+    if not data:
+        return res
+    inside = {f.replace("\\", "/") for f in files}
+    changed = {n.get("qualified_name"): n.get("name") for n in data.get("changed_nodes") or []
+               if isinstance(n, dict) and n.get("kind") != "File"}
+    called_by: dict[str, str] = {}   # caller's qualified name -> changed function it calls
+    for e in data.get("edges") or []:
+        if isinstance(e, dict) and e.get("kind") == "CALLS" and e.get("target") in changed:
+            called_by.setdefault(e.get("source"), str(changed[e["target"]]))
+    for n in data.get("impacted_nodes") or []:
+        if not isinstance(n, dict) or n.get("kind") == "File":
+            continue
+        rel = _rel(repo, str(n.get("file_path", "")))
+        if rel is None:
+            continue
+        if n.get("is_test"):
+            if rel not in res.tests:
+                res.tests.append(rel)
+        elif rel not in inside and n.get("qualified_name") in called_by and len(res.callers) < MAX_CALLERS:
+            res.callers.append((Use(rel, str(n.get("name", "")), int(n.get("line_start") or 0)),
+                                called_by[n["qualified_name"]]))
+    res.tests = res.tests[:MAX_TESTS]
+    return res
