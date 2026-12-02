@@ -19,13 +19,16 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from team import edits, jobs, llm, runner  # noqa: F401 (edits: tests and the client's files)
+from team import edits, graph, jobs, llm, runner, scout  # noqa: F401 (edits: tests and the client's files)
 from wb_settings import Settings
 
 PROMPT = (Path(__file__).resolve().parent / "prompts" / "checker.md").read_text(encoding="utf-8")
 FILES_CHARS = 30000
 MAX_FIX = 15
 DIFF_CHARS = 20000
+GRAPH_CHARS = 2500
+GRAPH_HEADER = "Code outside this step that uses what it changed (from the code graph; it can miss some):"
+CODE_EXT = set(scout.OUTLINE)   # the file kinds the code graph reads
 
 REQ_LINE = re.compile(r"^\s*\**\s*R(\d+)\s*\**\s*[:.)-]\s*\**\s*(DONE|MISSING|WRONG|PARTIAL|UNCLEAR)\**\s*[-:–—]?\s*(.*)$",
                       re.I | re.M)
@@ -49,6 +52,7 @@ class Verdict:
     by: str = ""                     # "the checks" or the model
     probe_code: str = ""             # the Checker's probes, when some of them show the code is wrong
     probe_details: str = ""
+    graph: str = ""                  # code outside the step that uses what it changed (from the code graph)
 
     def fix_text(self) -> str:
         """What the Builder gets for its next round."""
@@ -59,6 +63,8 @@ class Verdict:
         if self.probe_code:
             out.append("\nThe Checker's probe tests (they are not in the repository; they show the failing cases):\n"
                        f"```\n{self.probe_code}\n```\nWhat failed when they ran:\n```\n{self.probe_details}\n```")
+        if self.graph:
+            out.append("\n" + self.graph)
         return "\n".join(out)
 
 
@@ -79,6 +85,41 @@ def reference_files(repo: Path, changed: list[str], text: str) -> list[str]:
     rest = [f for f in builder.repo_files(repo) if f not in changed and not f.endswith(("package-lock.json", ".md"))]
     size = sum((repo / f).stat().st_size for f in rest if (repo / f).exists())
     return rest if size <= builder.SMALL_REPO else builder.must_see(text, rest)
+
+
+def graph_section(s: Settings, repo: Path, files: list[str], log=None) -> tuple[str, list[str]]:
+    """What the code graph says uses the code this step changed: (prompt text, extra reference files). Only non-test
+    code files count as changed. ("", []) when the graph is off or unusable, nothing was changed that it reads, or it
+    found nothing. Extra context for the Checker: it can miss some."""
+    if not graph.available(s):
+        return "", []
+    from team import builder   # (builder doesn't import the checker)
+    repo = Path(repo)
+    tdirs = builder.test_project_dirs(repo)
+    code = [f for f in dict.fromkeys(f.replace("\\", "/") for f in files)
+            if Path(f).suffix.lower() in CODE_EXT and not edits.looks_like_test(f, tdirs)]
+    if not code or not graph.ensure(s, repo, log):
+        return "", []
+    im = graph.impact(s, repo, code, log)
+    callers, tests = im.callers[:graph.MAX_CALLERS], im.tests[:graph.MAX_TESTS]
+    if log is not None:
+        log(f"code graph: {len(callers)} callers, {len(tests)} tests for the Checker")
+    if not callers and not tests:
+        return "", []
+    tail = "Tests that cover it: "
+    tests_line = tail + (", ".join(tests) if tests else "none found")
+    while len(tests_line) > GRAPH_CHARS // 2 and len(tests) > 1:   # the callers keep room
+        tests = tests[:-1]
+        tests_line = tail + ", ".join(tests)
+    text, shown = GRAPH_HEADER, []
+    for use, name in callers:
+        line = f"- {use} calls {name}"
+        if len(text) + 1 + len(line) + 1 + len(tests_line) > GRAPH_CHARS:
+            break
+        text += "\n" + line
+        shown.append(use.file)
+    extra = [f for f in dict.fromkeys(shown) if f not in code and (repo / f).is_file()]
+    return text + "\n" + tests_line, extra
 
 
 def files_text(repo: Path, files: list[str]) -> str:
@@ -177,6 +218,10 @@ def check(s: Settings, job: jobs.Job, step: str, requirements: list[str], since:
         files += [f for f in (context_files or []) if f not in files and (repo / f).exists()]
     reqs = "\n".join(f"R{i}. {r}" for i, r in enumerate(requirements, 1)) or "(none listed: judge against the step)"
     reference = reference_files(repo, files, step + "\n" + reqs)
+    graph_text, diff_files = "", changed_files(repo, since)
+    if diff_files:   # not for a step that changed nothing
+        graph_text, graph_files = graph_section(s, repo, diff_files, log=lambda t: job.log(t))
+        reference += [f for f in graph_files if f not in reference and f not in files]
     request = job.request()
     user = (f"Job: {card.title}\n" + (f"Goal: {card.goal}\n" if card.goal else "")
             + (f"\nFor reference only, the job's whole request (names and details come from it; the rest of it is "
@@ -186,6 +231,7 @@ def check(s: Settings, job: jobs.Job, step: str, requirements: list[str], since:
             + (f"Facts about this stack (judge the code by these):\n{notes}\n\n" if notes else "")
             + f"Your own run of the build and tests:\n{report}\n\n"
             f"The step's diff:\n```diff\n{step_diff(repo, since) or '(no changes)'}\n```\n\n"
+            + (graph_text + "\n\n" if graph_text else "")
             + ("The step changed no code: the Builder says the code already does it"
                + (f" ({already_done})" if already_done else "") + ". Judge the code as it is now.\n\n"
                if not changed_files(repo, since) else "")
@@ -272,6 +318,7 @@ def check(s: Settings, job: jobs.Job, step: str, requirements: list[str], since:
                                     "requirements, and correct that one" for f in own_failing]
         v.reasons.append("tests the Builder wrote still fail")
     v.checks = report
+    v.graph = graph_text
     job.log(f"Checker · round {round_no} · {v.verdict}",
             "\n".join(v.reasons + [f"{i}. {f}" for i, f in enumerate(v.fix_list, 1)]
                       + ([f"ASK: {v.question}"] if v.verdict == "ASK" else [])) or "all requirements done")

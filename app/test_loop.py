@@ -172,6 +172,80 @@ check("Checker: the copied template line is not a PASS", v.verdict == "FIX" and 
       f"{v.verdict} {v.fix_list}")
 check("Checker: no verdict and requirements missing is no verdict", checker.parse("hmm", 2).verdict == "")
 
+# the code graph section of the Checker and what the Builder gets on a FIX round
+_gsec = "Code outside this step that uses what it changed (from the code graph; it can miss some):\n- summary (src/cart.js:36) calls shipping"
+v = checker.Verdict("FIX", fix_list=["summary ignores FREESHIP"], by="the model", graph=_gsec)
+check("fix_text carries the graph section", v.fix_text().endswith("- summary (src/cart.js:36) calls shipping"), v.fix_text())
+check("fix_text: the FIX items come before the graph section", v.fix_text().index("1. summary ignores") < v.fix_text().index("code graph"))
+check("no graph: fix_text unchanged", "code graph" not in checker.Verdict("FIX", fix_list=["x"], by="m").fix_text()
+      and checker.Verdict("FIX", fix_list=["x"], by="m").fix_text() == "The Checker (m) found:\n1. x")
+
+# graph_section with a fake graph
+_greal = (graph.available, graph.ensure, graph.impact)
+_gcalls: list = []
+graph.available = lambda s: bool(s.team_graph)
+graph.ensure = lambda s, repo, log=None: _gcalls.append("ensure") or True
+graph.impact = lambda s, repo, files, log=None: (_gcalls.append(("impact", list(files))) or graph.Impact(
+    callers=[(graph.Use(f"src/u{i % 3}.js", f"user{i}", i), "shipping") for i in range(30)],
+    tests=[f"test/t{i}.js" for i in range(30)]))
+try:
+    _gs = Settings()
+    _gs.team_graph = True
+    for _n in range(3):
+        (src / "src" / f"u{_n}.js").write_text("export const x = 1;"+chr(10), encoding="utf-8")
+    txt, extra = checker.graph_section(_gs, src, ["src/cart.js", "README.md", "test/x.test.js", "package.json"])
+    check("graph_section: only non-test code files go to impact", _gcalls == ["ensure", ("impact", ["src/cart.js"])], str(_gcalls))
+    check("graph_section: caps 15 callers and 10 tests, header first, within 2500 characters",
+          txt.startswith(checker.GRAPH_HEADER) and txt.count("calls shipping") == 15 and txt.count("test/t") == 10
+          and len(txt) <= 2500 and "Tests that cover it: test/t0.js" in txt, txt[:300])
+    check("graph_section: extra files are the callers' files, once each, never a changed file",
+          extra == ["src/u0.js", "src/u1.js", "src/u2.js"] or set(extra) == {"src/u0.js", "src/u1.js", "src/u2.js"}, str(extra))
+    _gcalls.clear()
+    check("graph_section: README and test only -> nothing, and the graph isn't touched",
+          checker.graph_section(_gs, src, ["README.md"]) == ("", []) and checker.graph_section(_gs, src, ["test/x.test.js"]) == ("", [])
+          and _gcalls == [], str(_gcalls))
+    _go = Settings()
+    check("graph_section: graph off -> nothing", checker.graph_section(_go, src, ["src/cart.js"]) == ("", []) and _gcalls == [])
+    graph.impact = lambda s, repo, files, log=None: graph.Impact(callers=[(graph.Use("src/a.js", "f", 3), "g")], tests=[])
+    txt, extra = checker.graph_section(_gs, src, ["src/cart.js"])
+    check("graph_section: no tests -> 'none found'", txt.endswith("Tests that cover it: none found") and "- f (src/a.js:3) calls g" in txt, txt)
+    graph.impact = lambda s, repo, files, log=None: graph.Impact()
+    lg3: list[str] = []
+    check("graph_section: nothing found -> nothing, one log line",
+          checker.graph_section(_gs, src, ["src/cart.js"], log=lg3.append) == ("", [])
+          and lg3 == ["code graph: 0 callers, 0 tests for the Checker"], str(lg3))
+    graph.ensure = lambda s, repo, log=None: False
+    check("graph_section: graph not usable -> nothing", checker.graph_section(_gs, src, ["src/cart.js"]) == ("", []))
+finally:
+    graph.available, graph.ensure, graph.impact = _greal
+
+if graph.executable(s_on) is None:
+    print("SKIP  real-tool Checker graph checks: code-review-graph not found")
+else:
+    def _cgit(*a: str) -> None:
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *a], cwd=cart, check=True, capture_output=True)
+    with (cart / "src" / "money.js").open("a", encoding="utf-8") as fh:
+        fh.write("\n// touched\n")
+    _cgit("commit", "-qam", "money")
+    lg4: list[str] = []
+    (cart / "src" / "cart.js").write_text("import { formatSEK } from './money.js';"+chr(10)
+                                          + (cart / "src" / "cart.js").read_text(encoding="utf-8")
+                                          + chr(10)+"export function firstLabel(x) {"+chr(10)+"  return formatSEK(x);"+chr(10)+"}"+chr(10),
+                                          encoding="utf-8")
+    _cgit("commit", "-qam", "first caller")
+    txt, extra = checker.graph_section(s_on, cart, ["src/money.js"], log=lg4.append)
+    check("graph_section (real tool): names cart.js, which uses money.js", "firstLabel (src/cart.js:" in txt and extra == ["src/cart.js"], txt)
+    (cart / "src" / "cart.js").write_text((cart / "src" / "cart.js").read_text(encoding="utf-8")
+                                          + "\nexport function priceLabel(x) {\n  return formatSEK(x);\n}\n", encoding="utf-8")
+    _cgit("commit", "-qam", "new caller")
+    txt, extra = checker.graph_section(s_on, cart, ["src/money.js"], log=lg4.append)
+    check("graph_section (real tool): a caller added after the graph was built is named (ensure updates)",
+          "priceLabel" in txt and "calls formatSEK" in txt, txt)
+    check("graph_section (real tool): README and test files -> nothing",
+          checker.graph_section(s_on, cart, ["README.md"]) == ("", [])
+          and checker.graph_section(s_on, cart, ["test/cart.test.js"]) == ("", []))
+    check("graph_section: log line", any(l.startswith("code graph: ") and l.endswith("for the Checker") for l in lg4), str(lg4))
+
 # ---- the loop, with fake models ------------------------------------------------------------------
 
 client = TMP / "client"
@@ -385,6 +459,37 @@ check("the probe is never left in the repository; a copy is kept", not (job.repo
 check("PROBE-WRONG is accepted, and the same probe isn't held against the code again",
       v2.verdict == "PASS" and v3.verdict == "PASS" and state.get("wrong") == {2} and len(asked_probe) == 1,
       f"{v2.verdict} {v3.verdict} {state.get('wrong')}")
+
+# check() puts the graph section after the diff, adds its files to the reference, and keeps it on the Verdict
+(job.repo / "src" / "user.js").write_text("const { sum } = require('./sum');\nexports.total = (l) => sum(...l);\n", encoding="utf-8")
+(job.repo / "src" / "sum.js").write_text("exports.sum = (a = 0, b = 0) => a + b; // graph test\n", encoding="utf-8")
+jobs.git(job.repo, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+jobs.git(job.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "graph step")
+_greal = (graph.available, graph.ensure, graph.impact)
+graph.available = lambda s_: True
+graph.ensure = lambda s_, repo, log=None: True
+graph.impact = lambda s_, repo, files, log=None: graph.Impact(callers=[(graph.Use("src/user.js", "total", 2), "sum")], tests=[])
+sg = Settings()
+sg.team_graph = True
+sg.team_probes = False
+seen_g: list[str] = []
+wb_ai.ask = lambda s_, m, **k: (seen_g.append(m[-1]["content"]),
+                                wb_ai.Answer("R1: MISSING - x\nVERDICT: FIX\nFIX list:\n1. src/sum.js:1 - y", "checker", "here"))[1]
+try:
+    vg = checker.check(sg, job, "x", ["sum adds"], jobs.git(job.repo, "rev-parse", "HEAD~1"))
+    sg.team_graph = False
+    graph.available = _greal[0]
+    vo = checker.check(sg, job, "x", ["sum adds"], jobs.git(job.repo, "rev-parse", "HEAD~1"))
+finally:
+    wb_ai.ask = real_ask
+    graph.available, graph.ensure, graph.impact = _greal
+_p = seen_g[0] if seen_g else ""
+check("check(): the graph section comes after the diff, the caller's file is read whole, the Verdict carries it",
+      "- total (src/user.js:2) calls sum" in _p and _p.index("```\n\n" + checker.GRAPH_HEADER) < _p.index("- total (src/user.js")
+      and "--- src/user.js ---" in _p and vg.graph.endswith("Tests that cover it: none found")
+      and vg.fix_text().endswith(vg.graph), _p[-800:])
+check("check(): graph off -> no section in the prompt, nothing on the Verdict",
+      len(seen_g) == 2 and "code graph" not in seen_g[1] and vo.graph == "" and "code graph" not in vo.fix_text())
 
 ref = TMP / "ref"
 (ref / "src" / "Controllers").mkdir(parents=True)
