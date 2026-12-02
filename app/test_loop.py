@@ -61,6 +61,76 @@ check("the repository map lists functions, constants, endpoints and classes by l
                            "6 export const total", '1 app.MapGet("/api/todos"', "2 public class TodoStore",
                            "4 public Todo Add(string title)")), m)
 
+p = scout.ContextPack(requirements=["FREESHIP makes shipping 0"], files=["src/cart.js"],
+                      places=[{"requirement": 1, "file": "src/cart.js", "where": "shipping (line 30)"}])
+before = p.for_prompt()
+p.uses = ["src/cart.js shipping (line 30): called by summary (src/cart.js:36); tests: none found"]
+t = p.for_prompt()
+check("for_prompt: uses section", "Code that uses these functions (from the code graph; it can miss some):" in t
+      and "called by summary (src/cart.js:36)" in t, t)
+check("for_prompt: uses come after the places", t.index("Where each one happens") < t.index("Code that uses"))
+check("for_prompt: no section when empty", "code graph" not in scout.ContextPack(requirements=["x"], files=["a"]).for_prompt())
+check("for_prompt: unchanged without uses", before == scout.ContextPack(
+    requirements=p.requirements, files=p.files, places=p.places).for_prompt())
+
+# add_uses with a fake graph (no real tool needed)
+from team import graph  # noqa: E402
+_real = (graph.available, graph.ensure, graph.callers, graph.tests_for)
+fake_calls: list = []
+graph.available = lambda s: True
+graph.ensure = lambda s, repo, log=None: True
+graph.callers = lambda s, repo, file, name, log=None: [graph.Use("src/a.js", f"user{i}", i) for i in range(30)]
+graph.tests_for = lambda s, repo, file, name, log=None: [f"test/t{i}.js" for i in range(30)]
+try:
+    sf = Settings()
+    sf.team_graph = True
+    pk = scout.ContextPack(requirements=["x"], files=["src/cart.js"], places=[
+        {"requirement": 1, "file": "src/cart.js", "where": "shipping (line 3)"},
+        {"requirement": 1, "file": "src/cart.js", "where": "shipping() again"},
+        {"requirement": 1, "file": "src/cart.js", "where": "the whole file"},
+        {"requirement": 1, "file": "src/cart.js", "where": "nothere()"}])
+    scout.add_uses(sf, pk, src)
+    check("add_uses: caps 15 callers and 10 tests, one line per function (no repeats)",
+          len(pk.uses) == 1 and pk.uses[0].count("user") == 15 and pk.uses[0].count("test/t") == 10, str(pk.uses))
+    check("add_uses: line starts with file, name and the definition line",
+          pk.uses[0].startswith("src/cart.js shipping (line 3): called by "), pk.uses[0][:60])
+    check("add_uses: files unchanged", pk.files == ["src/cart.js"])
+    many = scout.ContextPack(requirements=["x"], files=["src/big.js"], places=[
+        {"requirement": 1, "file": "src/big.js", "where": f"fn{n:03d}name (line 1)"} for n in range(60)])
+    (src / "src" / "big.js").write_text("".join(f"export function fn{n:03d}name(a) {{\n  return a;\n}}\n"
+                                                for n in range(60)), encoding="utf-8")
+    scout.add_uses(sf, many, src)
+    body = "\n".join(many.uses)
+    check("add_uses: the section stays within 2500 characters", 0 < len(many.uses) < 60 and len(many.for_prompt()) > 0
+          and len(scout.uses_section(many.uses)) <= 2500, str(len(scout.uses_section(many.uses))))
+    graph.ensure = lambda s, repo, log=None: False
+    off = scout.ContextPack(requirements=["x"], files=["src/cart.js"],
+                            places=[{"requirement": 1, "file": "src/cart.js", "where": "shipping (line 3)"}])
+    scout.add_uses(sf, off, src)
+    check("add_uses: graph not usable leaves the pack alone", off.uses == [])
+finally:
+    graph.available, graph.ensure, graph.callers, graph.tests_for = _real
+
+# with the real tool on the cart fixture
+import subprocess  # noqa: E402
+s_on = Settings()
+s_on.team_graph = True
+if graph.executable(s_on) is None:
+    print("SKIP  real-tool Scout check: code-review-graph not found")
+else:
+    cart = TMP / "cart-fixture"
+    shutil.copytree(Path(__file__).resolve().parent.parent / "05-eval" / "golden-jobs" / "web-02-shop-cart" / "start", cart)
+    for a in (("init", "-q"), ("add", "-A"), ("commit", "-qm", "start")):
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *a], cwd=cart, check=True, capture_output=True)
+    rp = scout.ContextPack(requirements=["FREESHIP makes shipping 0"], files=["src/cart.js"],
+                           places=[{"requirement": 1, "file": "src/cart.js", "where": "shipping (line 30)"}])
+    lg: list[str] = []
+    scout.add_uses(s_on, rp, cart, log=lg.append)
+    check("add_uses (real tool): cart shipping is used by summary",
+          rp.uses == ["src/cart.js shipping (line 30): called by summary (src/cart.js:36); tests: none found"], str(rp.uses))
+    check("add_uses (real tool): files unchanged", rp.files == ["src/cart.js"])
+    check("add_uses: log line", lg == ["code graph: 1 callers, 0 tests for the Scout"], str(lg))
+
 v = checker.parse("R1: DONE - src/cart.js:40 rounds\nR2: MISSING - shipping() ignores the code\nVERDICT: PASS\n"
                   "FIX list:\n(none)", 2)
 check("Checker: PASS with a MISSING requirement counts as FIX, and the list comes from it",

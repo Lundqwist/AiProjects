@@ -83,7 +83,8 @@ def _run_step_once(s: Settings, job: jobs.Job, step: str, *, ask_fn: runner.AskF
 
     on_event("Scout", f"reading the repository with {llm.model_for(s, 'scout')}")
     pack = scout.scout(s, repo, step, files, protected, title=card.title, goal=card.goal, stack=stack,
-                       stack_notes=runner.pack_notes(stack), request=job.request())
+                       stack_notes=runner.pack_notes(stack), request=job.request(),
+                       log=lambda t: job.log(t))
     job.log("Scout · " + ("context pack" if pack.ok else "no usable pack (the Builder sees every file)"),
             pack.for_prompt() + (f"\n\nfiles: {', '.join(pack.files)}" if pack.files else "")
             + (f"\n\nproblems: {'; '.join(pack.problems)}" if pack.problems else ""))
