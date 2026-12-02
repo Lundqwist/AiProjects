@@ -53,7 +53,7 @@ def _say(log: LogFn, repo: Path, reason: str, once: bool = False) -> None:
     if log is None:
         return
     if once:
-        key = (str(repo), reason)
+        key = (os.path.normcase(str(Path(repo).resolve())), reason)
         if key in _logged:
             return
         _logged.add(key)
@@ -91,19 +91,46 @@ def _run(s, repo: Path, args: list[str], timeout: int, log: LogFn):
     return data if isinstance(data, dict) else None
 
 
-def _exclude(repo: Path) -> None:
-    info = repo / ".git" / "info"
-    if not info.parent.is_dir():
+def _git_dir(repo: Path) -> Path | None:
+    g = repo / ".git"
+    if g.is_dir():
+        return g
+    try:
+        if g.is_file():   # a worktree or submodule: ".git" is a file saying "gitdir: <path>"
+            line = g.read_text(encoding="utf-8").strip()
+            if line.startswith("gitdir:"):
+                d = Path(line[7:].strip())
+                d = d if d.is_absolute() else repo / d
+                return d if d.is_dir() else None
+    except OSError:
+        pass
+    try:
+        r = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=str(repo), capture_output=True, text=True,
+                           timeout=10, creationflags=runner.NO_WINDOW)
+        if r.returncode == 0 and r.stdout.strip():
+            d = Path(r.stdout.strip())
+            d = d if d.is_absolute() else repo / d
+            return d if d.is_dir() else None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _exclude(repo: Path, log: LogFn = None) -> None:
+    git_dir = _git_dir(repo)
+    if git_dir is None:
+        _say(log, repo, "no git folder found, the graph folder is not excluded from commits")
         return
     try:
+        info = git_dir / "info"
         info.mkdir(exist_ok=True)
         f = info / "exclude"
         text = f.read_text(encoding="utf-8") if f.exists() else ""
         if FOLDER + "/" not in text.splitlines():
             f.write_text(text + ("" if not text or text.endswith("\n") else "\n") + FOLDER + "/\n",
                          encoding="utf-8")
-    except OSError:
-        pass
+    except OSError as e:
+        _say(log, repo, f"could not write the git exclude ({e})")
 
 
 def ensure(s, repo: Path, log: LogFn = None) -> bool:
@@ -114,12 +141,13 @@ def ensure(s, repo: Path, log: LogFn = None) -> bool:
     if executable(s) is None:
         _say(log, repo, "not available (command not found)", once=True)
         return False
-    _exclude(repo)
+    _exclude(repo, log)
+    build = ["build", "-q", "--repo", str(repo)]
     if (repo / FOLDER).exists():
-        data = _run(s, repo, ["update", "--repo", str(repo)], UPDATE_TIMEOUT, log)
-    else:
-        data = _run(s, repo, ["build", "-q", "--repo", str(repo)], BUILD_TIMEOUT, log)
-    return data is not None
+        if _run(s, repo, ["update", "--repo", str(repo)], UPDATE_TIMEOUT, log) is not None:
+            return True
+        # a half-built folder (a timed-out build) must not stay broken: one full build before giving up
+    return _run(s, repo, build, BUILD_TIMEOUT, log) is not None
 
 
 def _rel(repo: Path, p: str) -> str | None:

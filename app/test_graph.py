@@ -69,13 +69,47 @@ else:
           [(u.file, u.name, f) for u, f in im.callers] == [("src/view.js", "label", "formatSEK")], str(im))
     im2 = graph.impact(s, repo, ["src/money.js", "src/view.js"])
     check("impact: callers inside the changed files dropped", im2.callers == [], str(im2))
+    # the same function name in two files: each file's callers and tests stay apart
+    (repo / "src" / "legacy.js").write_text(
+        "export function shipping(cart) {\n  return 99;\n}\n\nexport function legacyTotal(cart) {\n"
+        "  return shipping(cart);\n}\n")
+    (repo / "test" / "legacy.test.js").write_text(
+        "import { shipping } from '../src/legacy.js';\nimport test from 'node:test';\n"
+        "test('legacy shipping', () => { shipping({}); });\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "legacy")
+    check("ensure updates again", graph.ensure(s, repo))
+    cl = graph.callers(s, repo, "src/legacy.js", "shipping")
+    check("same name: legacy callers only", [(u.file, u.name) for u in cl] == [("src/legacy.js", "legacyTotal")], str(cl))
+    cc = graph.callers(s, repo, "src/cart.js", "shipping")
+    check("same name: cart callers only", [(u.file, u.name) for u in cc] == [("src/cart.js", "summary")], str(cc))
+    tl = graph.tests_for(s, repo, "src/legacy.js", "shipping")
+    tc = graph.tests_for(s, repo, "src/cart.js", "shipping")
+    check("same name: tests apart", "test/legacy.test.js" in tl and "test/legacy.test.js" not in tc, str((tl, tc)))
+    # a broken graph folder: update fails, ensure rebuilds
+    (repo / ".code-review-graph" / "graph.db").write_bytes(b"garbage")
+    check("ensure recovers from a broken graph", graph.ensure(s, repo))
+    check("and answers after it", [u.name for u in graph.callers(s, repo, "src/cart.js", "shipping")] == ["summary"])
 
 off = Settings()
 off.team_graph = False
 check("off: nothing", graph.callers(off, repo, "src/cart.js", "shipping") == [] and not graph.available(off)
       and not graph.ensure(off, repo))
 
+wt = TMP / "wt"
+(wt).mkdir()
+real_git = TMP / "realgit"
+(real_git).mkdir()
+(wt / ".git").write_text(f"gitdir: {real_git}\n")
+graph._exclude(wt)
+check("exclude written through a .git file", (real_git / "info" / "exclude").read_text().count(".code-review-graph/") == 1)
+nog = TMP / "nogit"
+nog.mkdir()
 logs: list[str] = []
+graph._exclude(nog, log=logs.append)
+check("no git folder: logged", len(logs) == 1 and logs[0].startswith("code graph:"), str(logs))
+
+logs = []
 bad = Settings()
 bad.team_graph, bad.team_graph_cmd = True, str(TMP / "nope.exe")
 graph.callers(bad, repo, "src/cart.js", "shipping", log=logs.append)
