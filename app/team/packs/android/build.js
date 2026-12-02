@@ -71,6 +71,8 @@ if (problems.length) {
 
 const gradlew = path.join(root, "gradlew.bat");
 const args = ["assembleDebug", "--offline", "--console=plain", "-q"];
-const r = spawnSync("cmd.exe", ["/d", "/s", "/c", `"${gradlew}" ${args.join(" ")}`], { cwd: root, stdio: "inherit",
+// cmd /s strips the first and the last quote of the line, so the whole command is wrapped in one more pair:
+// otherwise the quotes around a gradlew path with a space (D:\AI Workshop\...) are lost.
+const r = spawnSync("cmd.exe", ["/d", "/s", "/c", `""${gradlew}" ${args.join(" ")}"`], { cwd: root, stdio: "inherit",
                                                                                          windowsVerbatimArguments: true });
 process.exit(r.status === null ? 1 : r.status);

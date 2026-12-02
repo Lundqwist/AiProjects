@@ -15,12 +15,15 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
-from team import llm
+from team import graph, llm
 from wb_settings import Settings
 
 PROMPT = (Path(__file__).resolve().parent / "prompts" / "scout.md").read_text(encoding="utf-8")
 MAP_CHARS = 20000
+USES_CHARS = 2500
+USES_HEADER = "Code that uses these functions (from the code graph; it can miss some):"
 OUTLINE_PER_FILE = 40
 
 OUTLINE = {
@@ -54,6 +57,7 @@ class ContextPack:
     places: list[dict] = field(default_factory=list)   # {"requirement": n, "file": ..., "where": ..., "change": ...}
     files: list[str] = field(default_factory=list)
     notes: str = ""
+    uses: list[str] = field(default_factory=list)      # one line per function: who calls it, which tests cover it
     problems: list[str] = field(default_factory=list)  # what was wrong with the Scout's answer
     raw: str = ""
 
@@ -71,9 +75,22 @@ class ContextPack:
                        + "\n".join(f"- R{p.get('requirement', '?')} → {p.get('file', '?')}"
                                    + (f": {p['where']}" if p.get("where") else "")
                                    + (f" — {p['change']}" if p.get("change") else "") for p in self.places))
+        uses = uses_section(self.uses) if self.uses else ""
+        if uses:
+            out.append(uses)
         if self.notes:
             out.append(f"Notes from the Scout: {self.notes}")
         return "\n\n".join(out)
+
+
+def uses_section(uses: list[str]) -> str:
+    """The "Code that uses these functions" text, whole lines only, at most USES_CHARS characters."""
+    text = USES_HEADER
+    for line in uses:
+        if len(text) + 1 + len(line) + 2 > USES_CHARS:
+            break
+        text += "\n- " + line
+    return text if text != USES_HEADER else ""
 
 
 def outline(repo: Path, rel: str) -> tuple[int, list[str]]:
@@ -155,6 +172,44 @@ def link_named(pack: "ContextPack", repo: Path, files: list[str]) -> None:
                     pack.files.append(rel)
 
 
+def add_uses(s: Settings, pack: ContextPack, repo: Path, log: Callable[[str], None] | None = None) -> None:
+    """Fills pack.uses from the code graph: for each place that names a function the file defines, who calls it
+    and which tests reach it. Extra context only: nothing else in the pack changes, and with the graph off or
+    unusable nothing happens."""
+    if not graph.available(s):
+        return
+    defs: dict[str, dict[str, int]] = {}
+    targets: list[tuple[str, str, int]] = []
+    for p in pack.places:
+        rel = str(p.get("file") or "").replace("\\", "/")
+        if not rel:
+            continue
+        if rel not in defs:
+            defs[rel] = dict(symbols(repo, rel))
+        # first word of "where" the file defines; "Cart.shipping" counts as shipping
+        for chain in re.findall(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", str(p.get("where") or "")):
+            name = chain.rsplit(".", 1)[-1]
+            if name in defs[rel]:
+                if all((rel, name) != (r, n) for r, n, _ in targets):
+                    targets.append((rel, name, defs[rel][name]))
+                break
+    if not targets or not graph.ensure(s, repo, log):
+        return
+    n_callers = n_tests = 0
+    for rel, name, line in targets:
+        callers = graph.callers(s, repo, rel, name, log)[:graph.MAX_CALLERS]
+        tests = graph.tests_for(s, repo, rel, name, log)[:graph.MAX_TESTS]
+        n_callers += len(callers)
+        n_tests += len(tests)
+        if not callers and not tests:
+            continue   # the graph knows nothing about it: a line saying so is noise (and misleads)
+        pack.uses.append(f"{rel} {name} (line {line}): "
+                         + ("called by " + ", ".join(str(u) for u in callers) if callers else "no callers found")
+                         + "; tests: " + (", ".join(tests) or "none found"))
+    if log is not None:
+        log(f"code graph: {n_callers} callers, {n_tests} tests for the Scout")
+
+
 def looks_like_test_file(rel: str) -> bool:
     from team.edits import looks_like_test
     return looks_like_test(rel)
@@ -215,7 +270,8 @@ def parse(reply: str, files: list[str]) -> ContextPack:
 
 
 def scout(s: Settings, repo: Path, step: str, files: list[str], protected: set[str], *, title: str = "",
-          goal: str = "", stack: str = "web", stack_notes: str = "", request: str = "") -> ContextPack:
+          goal: str = "", stack: str = "web", stack_notes: str = "", request: str = "",
+          log: Callable[[str], None] | None = None) -> ContextPack:
     """Ask the Scout model; tries once more if its answer can't be read. `request`: the job's own request, where
     the step's names and details come from."""
     system = PROMPT.replace("{stack}", stack).replace("{stack_notes}", stack_notes or "(none)")
@@ -229,9 +285,16 @@ def scout(s: Settings, repo: Path, step: str, files: list[str], protected: set[s
     for attempt in (1, 2):
         a = llm.ask(s, "scout", system, user if attempt == 1 else
                     user + "\n\nYour last answer couldn't be used (" + "; ".join(pack.problems)
-                    + "). Answer with the JSON object only.", max_tokens=3000)
+                    + "). Answer with the JSON object only.", max_tokens=3000, log=log)
         pack = parse(a.text, files)
         if pack.ok:
             break
     link_named(pack, repo, files)
+    uses_before = list(pack.uses)
+    try:
+        add_uses(s, pack, repo, log)
+    except Exception as e:   # extra context only: never fails the Scout
+        pack.uses = uses_before
+        if log is not None:
+            log(f"code graph: the Scout's section failed ({e})")
     return pack

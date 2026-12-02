@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -189,6 +190,7 @@ def run_job_team(s: Settings, job_dir: Path, work: Path, tries: int) -> dict:
             "requirements": st.pack.requirements if st and st.pack else [],
             "verdicts": [v.verdict for v in st.verdicts] if st else [],
             "builder_tries": [len(b.tries) for b in st.builds] if st else [],
+            "false_fix": bool(st and st.status == "fix" and ok),
             "check_seconds": round(check_seconds), "passed": ok, "check_tail": tail(out_text, 25)})
         (job.folder / f"hidden-check-{n}.txt").write_text(out_text, encoding="utf-8")
         print(f"    round {n}: team {status} ({st.status if st else '-'}; Checker "
@@ -200,6 +202,28 @@ def run_job_team(s: Settings, job_dir: Path, work: Path, tries: int) -> dict:
         fix = f"The client's CI ran its own tests on your work and they failed. The last lines:\n\n{tail(out_text)}"
     result["model_seconds"] = round(result["model_seconds"])
     return result
+
+
+def run_safely(run_one, s: Settings, job_dir: Path, work: Path, tries: int) -> dict:
+    """One run; an exception in it is that run failing, not the bake-off ending: the result says
+    "error": "<type>: <message>" and the traceback goes beside the run's work folder (<work>-error.txt)."""
+    try:
+        return run_one(s, job_dir, work, tries)
+    except Exception as e:  # noqa: BLE001 - one broken run must not end the rest
+        try:
+            name = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))["name"]
+        except (OSError, ValueError, KeyError, TypeError):
+            name = job_dir.name
+        error = f"{type(e).__name__}: {e}"
+        where: Path | None = work.parent / f"{work.name}-error.txt"
+        try:
+            where.parent.mkdir(parents=True, exist_ok=True)
+            where.write_text(traceback.format_exc(), encoding="utf-8")
+        except OSError:
+            where = None
+        print(f"    ERROR, counted as failed: {error}" + (f" (traceback: {where})" if where else ""), flush=True)
+        return {"job": name, "passed": False, "passed_on_try": None, "tries": [], "model_seconds": 0,
+                "error": error}
 
 
 def unload(model: str) -> None:
@@ -217,6 +241,8 @@ def main() -> None:
                          "team = Scout + Builder + Checker")
     ap.add_argument("--checker", help="the team's Checker model (default: team_checker_model in Settings)")
     ap.add_argument("--scout", help="the team's Scout model (default: team_scout_model in Settings)")
+    ap.add_argument("--graph", choices=("on", "off"),
+                    help="the code graph for Scout and Checker (default: team_graph in Settings)")
     args = ap.parse_args()
     run_one ={"builder": run_job_builder, "team": run_job_team}.get(args.pipeline, run_job)
 
@@ -231,21 +257,24 @@ def main() -> None:
             s.team_checker_model = args.checker
         if args.scout:
             s.team_scout_model = args.scout
+        if args.graph:
+            s.team_graph = args.graph == "on"
+        graph = "on" if s.team_graph else "off"
         for rep in range(1, args.repeat + 1):
             for job_dir in jobs:
                 print(f"[{datetime.now():%H:%M:%S}] {model} · {job_dir.name} · run {rep} …", flush=True)
                 work = run_dir / model.replace(":", "_") / f"{job_dir.name}-run{rep}"
-                r = run_one(s, job_dir, work, args.tries)
-                r.update(model=model, run=rep, pipeline=args.pipeline)
+                r = run_safely(run_one, s, job_dir, work, args.tries)
+                r.update(model=model, run=rep, pipeline=args.pipeline, graph=graph)
                 results.append(r)
-                state = f"PASS on try {r['passed_on_try']}" if r["passed"] else "FAIL"
+                state = f"PASS on try {r['passed_on_try']}" if r["passed"] else "FAIL (error)" if r.get("error") else "FAIL"
                 print(f"    {state} · model {r['model_seconds']} s", flush=True)
                 (run_dir / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
         unload(model)
 
     # per job: "passed runs/runs (first-try passes)"
-    lines = ["| Model | " + " | ".join(j.name for j in jobs) + " | Passed | First try | Model time |",
-             "|---|" + "---|" * len(jobs) + "---|---|---|"]
+    lines = ["| Model | " + " | ".join(j.name for j in jobs) + " | Passed | First try | False FIX | Graph | Model time |",
+             "|---|" + "---|" * len(jobs) + "---|---|---|---|---|"]
     for model in args.models:
         mine = [r for r in results if r["model"] == model]
         cells = []
@@ -254,8 +283,9 @@ def main() -> None:
             cells.append(f"{sum(r['passed'] for r in rs)}/{len(rs)}")
         total = sum(r["model_seconds"] for r in mine)
         first = sum(r["passed_on_try"] == 1 for r in mine)
+        false_fix = sum(any(t.get("false_fix") for t in r["tries"]) for r in mine)
         lines.append(f"| {model} | " + " | ".join(cells) + f" | {sum(r['passed'] for r in mine)}/{len(mine)}"
-                     f" | {first}/{len(mine)} | {total // 60} min {total % 60} s |")
+                     f" | {first}/{len(mine)} | {false_fix} | {mine[0]['graph'] if mine else '-'} | {total // 60} min {total % 60} s |")
     table = "\n".join(lines)
     (run_dir / "results.md").write_text(table + "\n", encoding="utf-8")
     print("\n" + table + f"\n\nDetails: {run_dir}")

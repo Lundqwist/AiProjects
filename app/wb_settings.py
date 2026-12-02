@@ -65,6 +65,10 @@ class Settings:
     team_checker_model: str = "qwen3:8b"   # thinks first. Day 6: qwen3:30b caught more bugs judging finished code
     #   alone (7 vs 2 of 11), but end to end it was no better (when the team said done: 55 % right vs 59 %) and took
     #   twice as long; its wrong FIX items also broke correct code. deepseek-r1:8b gave empty answers.
+    # code-review-graph (team\graph.py): who calls a changed function and which tests cover it, given to the
+    # Scout and the Checker as extra context. Off by default; empty command = ~\.local\bin\code-review-graph.exe
+    team_graph: bool = False
+    team_graph_cmd: str = ""
 
     # Online AI for larger jobs, used while it has tokens. Keys stay in environment variables.
     online_mode: str = "big"          # off, big (larger jobs only), always

@@ -19,13 +19,18 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from team import edits, jobs, llm, runner  # noqa: F401 (edits: tests and the client's files)
+from team import edits, graph, jobs, llm, runner, scout  # noqa: F401 (edits: tests and the client's files)
 from wb_settings import Settings
 
 PROMPT = (Path(__file__).resolve().parent / "prompts" / "checker.md").read_text(encoding="utf-8")
 FILES_CHARS = 30000
 MAX_FIX = 15
 DIFF_CHARS = 20000
+GRAPH_CHARS = 2500
+GRAPH_NOTE = "Context only: judge this step's requirements; ask for changes here only if this step broke them."
+GRAPH_FOR_BUILDER = "For reference (from the code graph; change these only if a FIX item asks):"
+GRAPH_HEADER = "Code outside this step that uses what it changed (from the code graph; it can miss some):"
+CODE_EXT = set(scout.OUTLINE)   # the file kinds the code graph reads
 
 REQ_LINE = re.compile(r"^\s*\**\s*R(\d+)\s*\**\s*[:.)-]\s*\**\s*(DONE|MISSING|WRONG|PARTIAL|UNCLEAR)\**\s*[-:–—]?\s*(.*)$",
                       re.I | re.M)
@@ -49,6 +54,7 @@ class Verdict:
     by: str = ""                     # "the checks" or the model
     probe_code: str = ""             # the Checker's probes, when some of them show the code is wrong
     probe_details: str = ""
+    graph: str = ""                  # code outside the step that uses what it changed (from the code graph)
 
     def fix_text(self) -> str:
         """What the Builder gets for its next round."""
@@ -59,7 +65,15 @@ class Verdict:
         if self.probe_code:
             out.append("\nThe Checker's probe tests (they are not in the repository; they show the failing cases):\n"
                        f"```\n{self.probe_code}\n```\nWhat failed when they ran:\n```\n{self.probe_details}\n```")
+        graph_part = self.builder_graph() if self.graph else ""
+        if graph_part:
+            out.append("\n" + graph_part)
         return "\n".join(out)
+
+    def builder_graph(self) -> str:
+        """The graph section as the Builder gets it: its own first line, without the note written for the Checker."""
+        lines = [ln for ln in self.graph.splitlines() if ln.strip() != GRAPH_NOTE]
+        return "\n".join([GRAPH_FOR_BUILDER, *lines]) if any(ln.strip() for ln in lines) else ""
 
 
 def step_diff(repo: Path, since: str) -> str:
@@ -81,7 +95,42 @@ def reference_files(repo: Path, changed: list[str], text: str) -> list[str]:
     return rest if size <= builder.SMALL_REPO else builder.must_see(text, rest)
 
 
-def files_text(repo: Path, files: list[str]) -> str:
+def graph_section(s: Settings, repo: Path, files: list[str], log=None) -> tuple[str, list[str]]:
+    """What the code graph says uses the code this step changed: (prompt text, extra reference files). Only non-test
+    code files count as changed. ("", []) when the graph is off or unusable, nothing was changed that it reads, or it
+    found nothing. Extra context for the Checker: it can miss some."""
+    if not graph.available(s):
+        return "", []
+    from team import builder   # (builder doesn't import the checker)
+    repo = Path(repo)
+    tdirs = builder.test_project_dirs(repo)
+    code = [f for f in dict.fromkeys(f.replace("\\", "/") for f in files)
+            if Path(f).suffix.lower() in CODE_EXT and not edits.looks_like_test(f, tdirs)]
+    if not code or not graph.ensure(s, repo, log):
+        return "", []
+    im = graph.impact(s, repo, code, log)
+    callers, tests = im.callers[:graph.MAX_CALLERS], im.tests[:graph.MAX_TESTS]
+    if not callers and not tests:
+        return "", []
+    if log is not None:
+        log(f"code graph: {len(callers)} callers, {len(tests)} tests for the Checker")
+    tail = "Tests that cover it: "
+    tests_line = tail + (", ".join(tests) if tests else "none found")
+    while len(tests_line) > GRAPH_CHARS // 2 and len(tests) > 1:   # the callers keep room
+        tests = tests[:-1]
+        tests_line = tail + ", ".join(tests)
+    text, shown = GRAPH_HEADER, []
+    for use, name in callers:
+        line = f"- {use} calls {name}"
+        if len(text) + 1 + len(line) + 1 + len(tests_line) + 1 + len(GRAPH_NOTE) > GRAPH_CHARS:
+            break
+        text += "\n" + line
+        shown.append(use.file)
+    extra = [f for f in dict.fromkeys(shown) if f not in code and (repo / f).is_file()]
+    return text + "\n" + tests_line + "\n" + GRAPH_NOTE, extra
+
+
+def files_text(repo: Path, files: list[str], limit: int = FILES_CHARS) -> str:
     """Changed files whole, code before tests, with line numbers (the FIX list points at lines)."""
     order = sorted(files, key=lambda f: (edits.looks_like_test(f), f))
     parts, total = [], 0
@@ -95,7 +144,7 @@ def files_text(repo: Path, files: list[str]) -> str:
         except (UnicodeDecodeError, OSError):
             continue
         body = "\n".join(f"{n:>4}| {ln}" for n, ln in enumerate(lines, 1))
-        if total + len(body) > FILES_CHARS:
+        if total + len(body) > limit:
             parts.append(f"--- {rel} (left out: too long) ---")
             continue
         parts.append(f"--- {rel} ---\n{body}")
@@ -167,7 +216,7 @@ def check(s: Settings, job: jobs.Job, step: str, requirements: list[str], since:
     card = job.card()
     stack = (card.stack or ", ".join(runner.detect(repo)) or "web").split(",")[0].strip()
     notes = runner.pack_notes(stack)
-    files = changed_files(repo, since)
+    files = diff_files = changed_files(repo, since)
     if not files:
         # nothing changed (the Builder says the code already does it): judge the code it points at, and the
         # Scout's files. Day 7: with an empty diff the Checker saw no code at all and said "missing" three rounds
@@ -177,6 +226,20 @@ def check(s: Settings, job: jobs.Job, step: str, requirements: list[str], since:
         files += [f for f in (context_files or []) if f not in files and (repo / f).exists()]
     reqs = "\n".join(f"R{i}. {r}" for i, r in enumerate(requirements, 1)) or "(none listed: judge against the step)"
     reference = reference_files(repo, files, step + "\n" + reqs)
+    graph_text, graph_files = "", []
+    if diff_files:   # not for a step that changed nothing
+        try:
+            graph_text, graph_files = graph_section(s, repo, diff_files, log=lambda t: job.log(t))
+        except Exception as e:   # extra context only: never fails the check
+            job.log(f"code graph: the Checker's section failed ({e})")
+            graph_text, graph_files = "", []
+    reference_text = files_text(repo, reference) if reference else ""
+    # the graph's files get only what the step's own reference files left of the budget (Day 7: a file the step
+    # names must not be pushed out by a caller)
+    graph_files = [f for f in graph_files if f not in reference and f not in files]
+    left = FILES_CHARS - len(reference_text)
+    graph_part = files_text(repo, graph_files, left) if graph_files and left > 0 else ""
+    reference_text = "\n\n".join(x for x in (reference_text, graph_part) if x)
     request = job.request()
     user = (f"Job: {card.title}\n" + (f"Goal: {card.goal}\n" if card.goal else "")
             + (f"\nFor reference only, the job's whole request (names and details come from it; the rest of it is "
@@ -186,14 +249,15 @@ def check(s: Settings, job: jobs.Job, step: str, requirements: list[str], since:
             + (f"Facts about this stack (judge the code by these):\n{notes}\n\n" if notes else "")
             + f"Your own run of the build and tests:\n{report}\n\n"
             f"The step's diff:\n```diff\n{step_diff(repo, since) or '(no changes)'}\n```\n\n"
+            + (graph_text + "\n\n" if graph_text else "")
             + ("The step changed no code: the Builder says the code already does it"
                + (f" ({already_done})" if already_done else "") + ". Judge the code as it is now.\n\n"
-               if not changed_files(repo, since) else "")
-            + f"The {'changed ' if changed_files(repo, since) else ''}files as they are now (line numbers on the "
+               if not diff_files else "")
+            + f"The {'changed ' if diff_files else ''}files as they are now (line numbers on the "
               f"left):\n\n{files_text(repo, files)}"
             + (f"\n\nOther files of the repository, unchanged by this step (for reference: what they already do "
-               f"counts, so never ask for something one of them already has):\n\n{files_text(repo, reference)}"
-               if reference else ""))
+               f"counts, so never ask for something one of them already has):\n\n{reference_text}"
+               if reference_text else ""))
     probe = None
     probe_state = probe_state if probe_state is not None else {}
     if getattr(s, "team_probes", True) and requirements:
@@ -237,7 +301,8 @@ def check(s: Settings, job: jobs.Job, step: str, requirements: list[str], since:
         # the second try answers without thinking: an empty first answer means it thought past its budget
         a = llm.ask(s, "checker", PROMPT, user if attempt == 1 else
                     user + "\n\nAnswer now, in exactly the asked form: one line per requirement, then VERDICT.",
-                    max_tokens=24000 if attempt == 1 else 6000, temperature=0.1, think=attempt == 1)
+                    max_tokens=24000 if attempt == 1 else 6000, temperature=0.1, think=attempt == 1,
+                    log=lambda t: job.log(t))
         v = parse(a.text, len(requirements))
         v.by = llm.model_for(s, "checker")
         name = f"{len(list(folder.glob('*.md'))) + 1:02d}-round-{round_no}" + ("" if attempt == 1 else "-retry")
@@ -272,6 +337,7 @@ def check(s: Settings, job: jobs.Job, step: str, requirements: list[str], since:
                                     "requirements, and correct that one" for f in own_failing]
         v.reasons.append("tests the Builder wrote still fail")
     v.checks = report
+    v.graph = graph_text
     job.log(f"Checker · round {round_no} · {v.verdict}",
             "\n".join(v.reasons + [f"{i}. {f}" for i, f in enumerate(v.fix_list, 1)]
                       + ([f"ASK: {v.question}"] if v.verdict == "ASK" else [])) or "all requirements done")

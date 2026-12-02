@@ -1,0 +1,6 @@
+{
+  "name": "web-03-wowcharacters-chapter-retry",
+  "pack": "web",
+  "check": ["dotnet", "test", "WowCharacters.GoldenTests", "--nologo", "-v", "q", "--logger", "console;verbosity=normal"],
+  "timeout": 300
+}

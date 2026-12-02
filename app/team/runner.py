@@ -26,7 +26,8 @@ from typing import Callable
 
 PACKS_DIR = Path(__file__).resolve().parent / "packs"
 SKIP_DIRS = {".git", "node_modules", "bin", "obj", "dist", "build", "vendor", ".venv", "venv", "__pycache__",
-             ".vs", ".idea", ".workbench-history", "packages", "out", "coverage", ".next", ".nuxt"}
+             ".vs", ".idea", ".workbench-history", "packages", "out", "coverage", ".next", ".nuxt",
+             ".code-review-graph"}   # the code graph's folder (team\graph.py): never copied into a job or committed
 ACTIONS = ("restore", "build", "test", "lint", "typecheck", "package")
 TAIL = 200   # lines of output kept (the Checker's probes read every test's ok / not ok line from it)
 SECRET_ENV = re.compile(r"TOKEN|SECRET|PASSW|API_?KEY|_KEY$|CREDENTIAL|PRIVATE|CONNECTIONSTRING|_PAT$|COOKIE",

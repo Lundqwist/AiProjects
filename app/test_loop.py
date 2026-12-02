@@ -61,6 +61,109 @@ check("the repository map lists functions, constants, endpoints and classes by l
                            "6 export const total", '1 app.MapGet("/api/todos"', "2 public class TodoStore",
                            "4 public Todo Add(string title)")), m)
 
+p = scout.ContextPack(requirements=["FREESHIP makes shipping 0"], files=["src/cart.js"],
+                      places=[{"requirement": 1, "file": "src/cart.js", "where": "shipping (line 30)"}])
+before = p.for_prompt()
+p.uses = ["src/cart.js shipping (line 30): called by summary (src/cart.js:36); tests: none found"]
+t = p.for_prompt()
+check("for_prompt: uses section", "Code that uses these functions (from the code graph; it can miss some):" in t
+      and "called by summary (src/cart.js:36)" in t, t)
+check("for_prompt: uses come after the places", t.index("Where each one happens") < t.index("Code that uses"))
+check("for_prompt: no section when empty", "code graph" not in scout.ContextPack(requirements=["x"], files=["a"]).for_prompt())
+check("for_prompt: unchanged without uses", before == scout.ContextPack(
+    requirements=p.requirements, files=p.files, places=p.places).for_prompt())
+
+# add_uses with a fake graph (no real tool needed)
+from team import graph  # noqa: E402
+_real = (graph.available, graph.ensure, graph.callers, graph.tests_for)
+fake_calls: list = []
+graph.available = lambda s: True
+graph.ensure = lambda s, repo, log=None: True
+graph.callers = lambda s, repo, file, name, log=None: [graph.Use("src/a.js", f"user{i}", i) for i in range(30)]
+graph.tests_for = lambda s, repo, file, name, log=None: [f"test/t{i}.js" for i in range(30)]
+try:
+    sf = Settings()
+    sf.team_graph = True
+    pk = scout.ContextPack(requirements=["x"], files=["src/cart.js"], places=[
+        {"requirement": 1, "file": "src/cart.js", "where": "shipping (line 3)"},
+        {"requirement": 1, "file": "src/cart.js", "where": "shipping() again"},
+        {"requirement": 1, "file": "src/cart.js", "where": "the whole file"},
+        {"requirement": 1, "file": "src/cart.js", "where": "nothere()"}])
+    scout.add_uses(sf, pk, src)
+    check("add_uses: caps 15 callers and 10 tests, one line per function (no repeats)",
+          len(pk.uses) == 1 and pk.uses[0].count("user") == 15 and pk.uses[0].count("test/t") == 10, str(pk.uses))
+    check("add_uses: line starts with file, name and the definition line",
+          pk.uses[0].startswith("src/cart.js shipping (line 3): called by "), pk.uses[0][:60])
+    check("add_uses: files unchanged", pk.files == ["src/cart.js"])
+    many = scout.ContextPack(requirements=["x"], files=["src/big.js"], places=[
+        {"requirement": 1, "file": "src/big.js", "where": f"fn{n:03d}name (line 1)"} for n in range(60)])
+    (src / "src" / "big.js").write_text("".join(f"export function fn{n:03d}name(a) {{\n  return a;\n}}\n"
+                                                for n in range(60)), encoding="utf-8")
+    scout.add_uses(sf, many, src)
+    body = "\n".join(many.uses)
+    check("add_uses: the section stays within 2500 characters", 0 < len(many.uses) < 60 and len(many.for_prompt()) > 0
+          and len(scout.uses_section(many.uses)) <= 2500, str(len(scout.uses_section(many.uses))))
+    ens: list = []
+    graph.ensure = lambda s, repo, log=None: ens.append(1) or True
+    for where, want in (("in shipping()", ["shipping"]), ("function shipping()", ["shipping"]),
+                        ("Cart.shipping", ["shipping"]), ("the whole file", [])):
+        lg2: list[str] = []
+        ens.clear()
+        q = scout.ContextPack(requirements=["x"], files=["src/cart.js"],
+                              places=[{"requirement": 1, "file": "src/cart.js", "where": where}])
+        scout.add_uses(sf, q, src, log=lg2.append)
+        got = [u.split()[1] for u in q.uses]
+        check(f"add_uses: where {where!r} -> {want}", got == want, str(q.uses))
+        if not want:
+            check("add_uses: nothing resolved: no ensure, no log line", ens == [] and lg2 == [], str((ens, lg2)))
+    check("uses_section: no line fits -> empty", scout.uses_section(["x" * 3000]) == "")
+    check("for_prompt: no heading over an empty section",
+          "code graph" not in scout.ContextPack(requirements=["x"], files=["a"], uses=["x" * 3000]).for_prompt())
+    graph.ensure = lambda s, repo, log=None: True
+    pl = [{"requirement": 1, "file": "src/cart.js", "where": "shipping (line 3)"}]
+    for label, cs, ts, want in (
+            ("nothing known", [], [], None),
+            ("callers, no tests", [graph.Use("src/a.js", "caller", 7)], [],
+             "src/cart.js shipping (line 3): called by caller (src/a.js:7); tests: none found"),
+            ("tests, no callers", [], ["test/x.js"],
+             "src/cart.js shipping (line 3): no callers found; tests: test/x.js")):
+        graph.callers = lambda s, repo, file, name, log=None, cs=cs: cs
+        graph.tests_for = lambda s, repo, file, name, log=None, ts=ts: ts
+        lg3: list[str] = []
+        q = scout.ContextPack(requirements=["x"], files=["src/cart.js"], places=[dict(d) for d in pl])
+        scout.add_uses(sf, q, src, log=lg3.append)
+        check(f"add_uses: {label}", q.uses == ([want] if want else []), str(q.uses))
+        check(f"add_uses: {label}: log line stays", len(lg3) == 1 and lg3[0].startswith("code graph:"), str(lg3))
+        if want is None:
+            check("add_uses: nothing known -> no section", "code graph" not in q.for_prompt())
+    graph.ensure = lambda s, repo, log=None: False
+    off = scout.ContextPack(requirements=["x"], files=["src/cart.js"],
+                            places=[{"requirement": 1, "file": "src/cart.js", "where": "shipping (line 3)"}])
+    scout.add_uses(sf, off, src)
+    check("add_uses: graph not usable leaves the pack alone", off.uses == [])
+finally:
+    graph.available, graph.ensure, graph.callers, graph.tests_for = _real
+
+# with the real tool on the cart fixture
+import subprocess  # noqa: E402
+s_on = Settings()
+s_on.team_graph = True
+if graph.executable(s_on) is None:
+    print("SKIP  real-tool Scout check: code-review-graph not found")
+else:
+    cart = TMP / "cart-fixture"
+    shutil.copytree(Path(__file__).resolve().parent.parent / "05-eval" / "golden-jobs" / "web-02-shop-cart" / "start", cart)
+    for a in (("init", "-q"), ("add", "-A"), ("commit", "-qm", "start")):
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *a], cwd=cart, check=True, capture_output=True)
+    rp = scout.ContextPack(requirements=["FREESHIP makes shipping 0"], files=["src/cart.js"],
+                           places=[{"requirement": 1, "file": "src/cart.js", "where": "shipping (line 30)"}])
+    lg: list[str] = []
+    scout.add_uses(s_on, rp, cart, log=lg.append)
+    check("add_uses (real tool): cart shipping is used by summary",
+          rp.uses == ["src/cart.js shipping (line 30): called by summary (src/cart.js:36); tests: none found"], str(rp.uses))
+    check("add_uses (real tool): files unchanged", rp.files == ["src/cart.js"])
+    check("add_uses: log line", lg == ["code graph: 1 callers, 0 tests for the Scout"], str(lg))
+
 v = checker.parse("R1: DONE - src/cart.js:40 rounds\nR2: MISSING - shipping() ignores the code\nVERDICT: PASS\n"
                   "FIX list:\n(none)", 2)
 check("Checker: PASS with a MISSING requirement counts as FIX, and the list comes from it",
@@ -85,6 +188,88 @@ v = checker.parse("R1: DONE - fine\nR2: MISSING - no null\nVERDICT: PASS | FIX |
 check("Checker: the copied template line is not a PASS", v.verdict == "FIX" and v.fix_list == ["R2: no null"],
       f"{v.verdict} {v.fix_list}")
 check("Checker: no verdict and requirements missing is no verdict", checker.parse("hmm", 2).verdict == "")
+
+# the code graph section of the Checker and what the Builder gets on a FIX round
+_gsec = ("Code outside this step that uses what it changed (from the code graph; it can miss some):\n"
+         "- summary (src/cart.js:36) calls shipping\nTests that cover it: none found\n" + checker.GRAPH_NOTE)
+v = checker.Verdict("FIX", fix_list=["summary ignores FREESHIP"], by="the model", graph=_gsec)
+check("fix_text carries the graph section without the Checker's note",
+      v.fix_text().endswith("- summary (src/cart.js:36) calls shipping\nTests that cover it: none found")
+      and checker.GRAPH_NOTE not in v.fix_text(), v.fix_text())
+check("fix_text: the Builder's own first line opens the graph section",
+      "\n\n" + checker.GRAPH_FOR_BUILDER + "\n" + checker.GRAPH_HEADER + "\n- summary" in v.fix_text(), v.fix_text())
+check("fix_text: the FIX items come before the graph section", v.fix_text().index("1. summary ignores") < v.fix_text().index("code graph"))
+check("fix_text: a graph holding only the note adds nothing",
+      checker.Verdict("FIX", fix_list=["x"], by="m", graph=checker.GRAPH_NOTE).fix_text() == "The Checker (m) found:\n1. x")
+check("no graph: fix_text unchanged", "code graph" not in checker.Verdict("FIX", fix_list=["x"], by="m").fix_text()
+      and checker.Verdict("FIX", fix_list=["x"], by="m").fix_text() == "The Checker (m) found:\n1. x")
+
+# graph_section with a fake graph
+_greal = (graph.available, graph.ensure, graph.impact)
+_gcalls: list = []
+graph.available = lambda s: bool(s.team_graph)
+graph.ensure = lambda s, repo, log=None: _gcalls.append("ensure") or True
+graph.impact = lambda s, repo, files, log=None: (_gcalls.append(("impact", list(files))) or graph.Impact(
+    callers=[(graph.Use(f"src/u{i % 3}.js", f"user{i}", i), "shipping") for i in range(30)],
+    tests=[f"test/t{i}.js" for i in range(30)]))
+try:
+    _gs = Settings()
+    _gs.team_graph = True
+    for _n in range(3):
+        (src / "src" / f"u{_n}.js").write_text("export const x = 1;"+chr(10), encoding="utf-8")
+    txt, extra = checker.graph_section(_gs, src, ["src/cart.js", "README.md", "test/x.test.js", "package.json"])
+    check("graph_section: only non-test code files go to impact", _gcalls == ["ensure", ("impact", ["src/cart.js"])], str(_gcalls))
+    check("graph_section: caps 15 callers and 10 tests, header first, within 2500 characters",
+          txt.startswith(checker.GRAPH_HEADER) and txt.count("calls shipping") == 15 and txt.count("test/t") == 10
+          and len(txt) <= 2500 and "Tests that cover it: test/t0.js" in txt, txt[:300])
+    check("graph_section: extra files are the callers' files, once each, never a changed file",
+          sorted(extra) == ["src/u0.js", "src/u1.js", "src/u2.js"], str(extra))
+    _gcalls.clear()
+    check("graph_section: README and test only -> nothing, and the graph isn't touched",
+          checker.graph_section(_gs, src, ["README.md"]) == ("", []) and checker.graph_section(_gs, src, ["test/x.test.js"]) == ("", [])
+          and _gcalls == [], str(_gcalls))
+    _go = Settings()
+    check("graph_section: graph off -> nothing", checker.graph_section(_go, src, ["src/cart.js"]) == ("", []) and _gcalls == [])
+    graph.impact = lambda s, repo, files, log=None: graph.Impact(callers=[(graph.Use("src/a.js", "f", 3), "g")], tests=[])
+    txt, extra = checker.graph_section(_gs, src, ["src/cart.js"])
+    check("graph_section: the context-only note closes the section, within the cap", txt.splitlines()[-1].startswith("Context only:") and len(txt) <= 2500)
+    check("graph_section: no tests -> 'none found'", txt.endswith("Tests that cover it: none found\n" + checker.GRAPH_NOTE) and "- f (src/a.js:3) calls g" in txt, txt)
+    graph.impact = lambda s, repo, files, log=None: graph.Impact()
+    lg3: list[str] = []
+    check("graph_section: nothing found -> nothing, one log line",
+          checker.graph_section(_gs, src, ["src/cart.js"], log=lg3.append) == ("", [])
+          and lg3 == [], str(lg3))
+    graph.ensure = lambda s, repo, log=None: False
+    check("graph_section: graph not usable -> nothing", checker.graph_section(_gs, src, ["src/cart.js"]) == ("", []))
+finally:
+    graph.available, graph.ensure, graph.impact = _greal
+
+if graph.executable(s_on) is None:
+    print("SKIP  real-tool Checker graph checks: code-review-graph not found")
+else:
+    def _cgit(*a: str) -> None:
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *a], cwd=cart, check=True, capture_output=True)
+    with (cart / "src" / "money.js").open("a", encoding="utf-8") as fh:
+        fh.write("\n// touched\n")
+    _cgit("commit", "-qam", "money")
+    lg4: list[str] = []
+    (cart / "src" / "cart.js").write_text("import { formatSEK } from './money.js';"+chr(10)
+                                          + (cart / "src" / "cart.js").read_text(encoding="utf-8")
+                                          + chr(10)+"export function firstLabel(x) {"+chr(10)+"  return formatSEK(x);"+chr(10)+"}"+chr(10),
+                                          encoding="utf-8")
+    _cgit("commit", "-qam", "first caller")
+    txt, extra = checker.graph_section(s_on, cart, ["src/money.js"], log=lg4.append)
+    check("graph_section (real tool): names cart.js, which uses money.js", "firstLabel (src/cart.js:" in txt and extra == ["src/cart.js"], txt)
+    (cart / "src" / "cart.js").write_text((cart / "src" / "cart.js").read_text(encoding="utf-8")
+                                          + "\nexport function priceLabel(x) {\n  return formatSEK(x);\n}\n", encoding="utf-8")
+    _cgit("commit", "-qam", "new caller")
+    txt, extra = checker.graph_section(s_on, cart, ["src/money.js"], log=lg4.append)
+    check("graph_section (real tool): a caller added after the graph was built is named (ensure updates)",
+          "priceLabel" in txt and "calls formatSEK" in txt, txt)
+    check("graph_section (real tool): README and test files -> nothing",
+          checker.graph_section(s_on, cart, ["README.md"]) == ("", [])
+          and checker.graph_section(s_on, cart, ["test/cart.test.js"]) == ("", []))
+    check("graph_section: log line", any(l.startswith("code graph: ") and l.endswith("for the Checker") for l in lg4), str(lg4))
 
 # ---- the loop, with fake models ------------------------------------------------------------------
 
@@ -299,6 +484,154 @@ check("the probe is never left in the repository; a copy is kept", not (job.repo
 check("PROBE-WRONG is accepted, and the same probe isn't held against the code again",
       v2.verdict == "PASS" and v3.verdict == "PASS" and state.get("wrong") == {2} and len(asked_probe) == 1,
       f"{v2.verdict} {v3.verdict} {state.get('wrong')}")
+
+# check() puts the graph section after the diff, adds its files to the reference, and keeps it on the Verdict
+(job.repo / "src" / "user.js").write_text("const { sum } = require('./sum');\nexports.total = (l) => sum(...l);\n", encoding="utf-8")
+(job.repo / "src" / "sum.js").write_text("exports.sum = (a = 0, b = 0) => a + b; // graph test\n", encoding="utf-8")
+jobs.git(job.repo, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+jobs.git(job.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "graph step")
+_greal = (graph.available, graph.ensure, graph.impact)
+graph.available = lambda s_: True
+graph.ensure = lambda s_, repo, log=None: True
+graph.impact = lambda s_, repo, files, log=None: graph.Impact(callers=[(graph.Use("src/user.js", "total", 2), "sum")], tests=[])
+sg = Settings()
+sg.team_graph = True
+sg.team_probes = False
+seen_g: list[str] = []
+wb_ai.ask = lambda s_, m, **k: (seen_g.append(m[-1]["content"]),
+                                wb_ai.Answer("R1: MISSING - x\nVERDICT: FIX\nFIX list:\n1. src/sum.js:1 - y", "checker", "here"))[1]
+try:
+    vg = checker.check(sg, job, "x", ["sum adds"], jobs.git(job.repo, "rev-parse", "HEAD~1"))
+    sg.team_graph = False
+    graph.available = _greal[0]
+    vo = checker.check(sg, job, "x", ["sum adds"], jobs.git(job.repo, "rev-parse", "HEAD~1"))
+finally:
+    wb_ai.ask = real_ask
+    graph.available, graph.ensure, graph.impact = _greal
+_p = seen_g[0] if seen_g else ""
+check("check(): the graph section comes after the diff, the caller's file is read whole, the Verdict carries it",
+      "- total (src/user.js:2) calls sum" in _p and _p.index("```\n\n" + checker.GRAPH_HEADER) < _p.index("- total (src/user.js")
+      and "--- src/user.js ---" in _p and vg.graph.endswith("Tests that cover it: none found\n" + checker.GRAPH_NOTE)
+      and checker.GRAPH_NOTE in _p
+      and vg.fix_text().endswith(checker.GRAPH_FOR_BUILDER + "\n" + vg.graph[:-len("\n" + checker.GRAPH_NOTE)])
+      and checker.GRAPH_NOTE not in vg.fix_text(), _p[-800:])
+check("check(): graph off -> no section in the prompt, nothing on the Verdict",
+      len(seen_g) == 2 and "code graph" not in seen_g[1] and vo.graph == "" and "code graph" not in vo.fix_text())
+
+# a big repository: graph files get only the budget the step's own reference files leave
+(job.repo / "src" / "named.js").write_text("".join(f"// named helper line {n:04d} padding padding\n" for n in range(400)), encoding="utf-8")
+(job.repo / "src" / "a_caller.js").write_text("".join(f"// caller line {n:04d} padding padding padding\n" for n in range(400)), encoding="utf-8")
+(job.repo / "src" / "z_small.js").write_text("const { sum } = require('./sum');\nexports.z = () => sum(1, 2);\n", encoding="utf-8")
+jobs.git(job.repo, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+jobs.git(job.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "big repo files")
+(job.repo / "src" / "sum.js").write_text("exports.sum = (a = 0, b = 0) => a + b; // big repo step\n", encoding="utf-8")
+jobs.git(job.repo, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+jobs.git(job.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "big repo step")
+graph.available = lambda s_: True
+graph.ensure = lambda s_, repo, log=None: True
+graph.impact = lambda s_, repo, files, log=None: graph.Impact(callers=[(graph.Use("src/a_caller.js", "bigcaller", 1), "sum"),
+                                                                        (graph.Use("src/z_small.js", "z", 2), "sum")], tests=[])
+seen_b: list[str] = []
+wb_ai.ask = lambda s_, m, **k: (seen_b.append(m[-1]["content"]),
+                                wb_ai.Answer("R1: DONE - ok\nVERDICT: PASS", "checker", "here"))[1]
+try:
+    big_head = jobs.git(job.repo, "rev-parse", "HEAD~1")
+    from team import builder as _bld
+    _size = sum((job.repo / f).stat().st_size for f in _bld.repo_files(job.repo))
+    checker.check(sg, job, "change src/named.js too", ["sum adds"], big_head)
+    sg.team_graph = False
+    graph.available = _greal[0]
+    checker.check(sg, job, "change src/named.js too", ["sum adds"], big_head)
+finally:
+    wb_ai.ask = real_ask
+    graph.available, graph.ensure, graph.impact = _greal
+    sg.team_graph = True
+_b = seen_b[0] if seen_b else ""
+check("big repo: the fixture really is above the small-repository limit", _size > _bld.SMALL_REPO, str(_size))
+check("big repo: a file the step names stays, a graph file that fits joins, one that doesn't fit is left out",
+      "--- src/named.js ---" in _b and "--- src/z_small.js ---" in _b and "--- src/a_caller.js (left out: too long) ---" in _b,
+      "\n".join(l for l in _b.splitlines() if l.startswith("---")))
+check("big repo: without the graph the same step shows the named file and no caller files",
+      "--- src/named.js ---" in seen_b[1] and "src/z_small.js" not in seen_b[1] and "src/a_caller.js" not in seen_b[1])
+
+# the graph section failing can't fail the check
+graph.available = lambda s_: True
+graph.ensure = lambda s_, repo, log=None: (_ for _ in ()).throw(RuntimeError("boom"))
+wb_ai.ask = lambda s_, m, **k: wb_ai.Answer("R1: DONE - ok\nVERDICT: PASS", "checker", "here")
+try:
+    vb = checker.check(sg, job, "x", ["sum adds"], big_head)
+finally:
+    wb_ai.ask = real_ask
+    graph.available, graph.ensure, graph.impact = _greal
+check("graph_section raising: the check goes on without a section", vb.verdict == "PASS" and vb.graph == "", f"{vb.verdict} {vb.graph!r}")
+
+# the Scout's graph section failing can't fail the Scout: the pack stays as the model gave it
+_real_add = scout.add_uses
+lg_s: list[str] = []
+scout.add_uses = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("graph boom"))
+wb_ai.ask = lambda s_, m, **k: wb_ai.Answer(SCOUT, "scout", "here")
+try:
+    ps = scout.scout(s, client, "Make sum add", ["src/sum.js", "test/sum.test.js"], set(), log=lg_s.append)
+finally:
+    wb_ai.ask = real_ask
+    scout.add_uses = _real_add
+check("Scout: add_uses raising -> the pack is kept, one 'code graph:' line",
+      ps.ok and ps.uses == [] and lg_s == ["code graph: the Scout's section failed (graph boom)"], f"{ps.ok} {lg_s}")
+
+# an Ollama error in a team model call is an empty answer, logged; the callers' own retry paths take over
+import ollama  # noqa: E402
+_err = ollama.ResponseError("prediction aborted, token repeat limit reached", 500)
+lg_o: list[str] = []
+wb_ai.ask = lambda s_, m, **k: (_ for _ in ()).throw(_err)
+try:
+    ao = llm.ask(s, "checker", "sys", "user", log=lg_o.append)
+finally:
+    wb_ai.ask = real_ask
+check("llm.ask: Ollama ResponseError -> empty Answer, logged with the error text",
+      isinstance(ao, wb_ai.Answer) and ao.text == "" and len(lg_o) == 1
+      and "token repeat limit reached" in lg_o[0] and lg_o[0].startswith("checker:"), f"{ao!r} {lg_o}")
+
+seq: list = []
+
+
+def flaky(answers):
+    def f(s_, m, **k):
+        seq.append(1)
+        a = answers[len(seq) - 1]
+        if isinstance(a, Exception):
+            raise a
+        return wb_ai.Answer(a, "m", "here")
+    return f
+
+
+seq.clear()
+lg_o = []
+wb_ai.ask = flaky([_err, SCOUT])
+try:
+    po = scout.scout(s, client, "Make sum add", ["src/sum.js", "test/sum.test.js"], set(), log=lg_o.append)
+finally:
+    wb_ai.ask = real_ask
+check("Scout: an Ollama error on the first try -> the retry answers", po.ok and len(seq) == 2
+      and any("token repeat limit" in x for x in lg_o), f"{po.ok} {len(seq)} {lg_o}")
+
+sg.team_graph = False
+seq.clear()
+wb_ai.ask = flaky([_err, "R1: DONE - ok\nVERDICT: PASS"])
+try:
+    vc = checker.check(sg, job, "x", ["sum adds"], big_head)
+finally:
+    wb_ai.ask = real_ask
+check("Checker: an Ollama error on the first try -> the second try's verdict", vc.verdict == "PASS" and len(seq) == 2,
+      f"{vc.verdict} {len(seq)}")
+seq.clear()
+wb_ai.ask = flaky([_err, _err])
+try:
+    vc2 = checker.check(sg, job, "x", ["sum adds"], big_head)
+finally:
+    wb_ai.ask = real_ask
+check("Checker: Ollama errors on both tries -> ASK, the job goes on", vc2.verdict == "ASK" and len(seq) == 2
+      and "Ollama: prediction aborted" in job.log_path.read_text(encoding="utf-8"), vc2.verdict)
+sg.team_graph = True
 
 ref = TMP / "ref"
 (ref / "src" / "Controllers").mkdir(parents=True)

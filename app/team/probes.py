@@ -122,7 +122,7 @@ def write(s: Settings, job: jobs.Job, step: str, requirements: list[str], exampl
             + f"\n\nWrite the probe file {probe_path} ({LANG.get(ext, ext)}).")
     if error:
         user += f"\n\nYour last probe file didn't run:\n```\n{error}\n```\nFix it."
-    a = llm.ask(s, "checker", PROMPT, user, max_tokens=16000, temperature=0.1)
+    a = llm.ask(s, "checker", PROMPT, user, max_tokens=16000, temperature=0.1, log=lambda t: job.log(t))
     return _code_block(a.text)
 
 
