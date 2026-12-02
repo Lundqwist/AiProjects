@@ -53,7 +53,11 @@ def _say(log: LogFn, repo: Path, reason: str, once: bool = False) -> None:
     if log is None:
         return
     if once:
-        key = (os.path.normcase(str(Path(repo).resolve())), reason)
+        try:
+            where = str(Path(repo).resolve())
+        except (OSError, RuntimeError, ValueError):
+            where = str(repo)
+        key = (os.path.normcase(where), reason)
         if key in _logged:
             return
         _logged.add(key)
@@ -91,27 +95,39 @@ def _run(s, repo: Path, args: list[str], timeout: int, log: LogFn):
     return data if isinstance(data, dict) else None
 
 
+def _as_dir(repo: Path, text: str) -> Path | None:
+    d = Path(text.strip())
+    d = d if d.is_absolute() else repo / d
+    return d if d.is_dir() else None
+
+
 def _git_dir(repo: Path) -> Path | None:
-    g = repo / ".git"
-    if g.is_dir():
-        return g
+    """The folder whose info/exclude git reads: the common git dir (in a linked worktree that is the main
+    repository's .git, not the per-worktree folder the .git file points at)."""
     try:
-        if g.is_file():   # a worktree or submodule: ".git" is a file saying "gitdir: <path>"
-            line = g.read_text(encoding="utf-8").strip()
-            if line.startswith("gitdir:"):
-                d = Path(line[7:].strip())
-                d = d if d.is_absolute() else repo / d
-                return d if d.is_dir() else None
-    except OSError:
-        pass
-    try:
-        r = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=str(repo), capture_output=True, text=True,
-                           timeout=10, creationflags=runner.NO_WINDOW)
+        r = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=str(repo), capture_output=True,
+                           text=True, errors="replace", timeout=10, creationflags=runner.NO_WINDOW)
         if r.returncode == 0 and r.stdout.strip():
-            d = Path(r.stdout.strip())
-            d = d if d.is_absolute() else repo / d
-            return d if d.is_dir() else None
+            d = _as_dir(repo, r.stdout)
+            if d is not None:
+                return d
     except (OSError, subprocess.SubprocessError):
+        pass
+    g = repo / ".git"
+    try:
+        if g.is_dir():
+            return g
+        if g.is_file():   # a worktree or submodule: ".git" is a file saying "gitdir: <path>"
+            line = g.read_text(encoding="utf-8", errors="replace").strip()
+            d = _as_dir(repo, line[7:]) if line.startswith("gitdir:") else None
+            if d is not None:
+                c = d / "commondir"   # a linked worktree: relative path to the main .git
+                if c.is_file():
+                    common = _as_dir(d, c.read_text(encoding="utf-8", errors="replace"))
+                    if common is not None:
+                        return common
+            return d
+    except OSError:
         pass
     return None
 
@@ -119,7 +135,7 @@ def _git_dir(repo: Path) -> Path | None:
 def _exclude(repo: Path, log: LogFn = None) -> None:
     git_dir = _git_dir(repo)
     if git_dir is None:
-        _say(log, repo, "no git folder found, the graph folder is not excluded from commits")
+        _say(log, repo, "no git folder found, the graph folder is not excluded from commits", once=True)
         return
     try:
         info = git_dir / "info"
@@ -129,7 +145,7 @@ def _exclude(repo: Path, log: LogFn = None) -> None:
         if FOLDER + "/" not in text.splitlines():
             f.write_text(text + ("" if not text or text.endswith("\n") else "\n") + FOLDER + "/\n",
                          encoding="utf-8")
-    except OSError as e:
+    except (OSError, ValueError) as e:
         _say(log, repo, f"could not write the git exclude ({e})")
 
 

@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from team import graph  # noqa: E402
 from wb_settings import Settings  # noqa: E402
 
+NL = chr(10)
 failures: list[str] = []
 TMP = Path(tempfile.mkdtemp(prefix="wb-graph-test-"))
 START = Path(__file__).resolve().parent.parent / "05-eval" / "golden-jobs" / "web-02-shop-cart" / "start"
@@ -97,12 +98,16 @@ check("off: nothing", graph.callers(off, repo, "src/cart.js", "shipping") == [] 
       and not graph.ensure(off, repo))
 
 wt = TMP / "wt"
-(wt).mkdir()
-real_git = TMP / "realgit"
-(real_git).mkdir()
-(wt / ".git").write_text(f"gitdir: {real_git}\n")
+wt.mkdir()
+common = TMP / "main" / ".git"
+wtgit = common / "worktrees" / "wt"
+wtgit.mkdir(parents=True)
+(wtgit / "commondir").write_text("../.." + NL)
+(wt / ".git").write_text(f"gitdir: {wtgit}" + NL)
 graph._exclude(wt)
-check("exclude written through a .git file", (real_git / "info" / "exclude").read_text().count(".code-review-graph/") == 1)
+check("worktree: exclude goes to the common git dir",
+      (common / "info" / "exclude").read_text().count(".code-review-graph/") == 1
+      and not (wtgit / "info" / "exclude").exists())
 nog = TMP / "nogit"
 nog.mkdir()
 logs: list[str] = []
