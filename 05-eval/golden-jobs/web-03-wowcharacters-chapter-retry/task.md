@@ -5,7 +5,7 @@ their stories. The StoryMaker program posts new chapters to it with `POST /api/{
 1. **Retries make copies.** When the connection drops after StoryMaker has posted a new chapter, it posts it
    again, and the story gets the same chapter twice. From now on StoryMaker says which number a new chapter is
    meant to get: `{ "markdown": "...", "chapter": 7 }` when the story has chapters 1-6. `SaveChapter` must
-   accept the number right after the last chapter and save the text as that chapter, and the API answers 200
+   accept the number right after the last chapter (the highest number the story has) and save the text as that chapter, and the API answers 200
    with `{ "key": ..., "chapter": 7 }`, like any other save. A retry with `"chapter": 7` then finds chapter 7
    and replaces it, so no copy appears. A story without chapters starts at 1.
    A number further ahead (9 when the last chapter is 6), 0 or a negative number is refused: `SaveChapter`
