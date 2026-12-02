@@ -106,7 +106,7 @@ check("for_prompt: no section when empty", "code graph" not in scout.ContextPack
   Plus, when the real tool exists: `scout.add_uses(s_on, pack, repo)` on the cart fixture fills `pack.uses` with the line above and leaves `pack.files` unchanged.
 
 - [ ] **Step 2: Run** `app\test_loop.py` → the new checks FAIL.
-- [ ] **Step 3: Implement.** `add_uses`: when `graph.available(s)` and `graph.ensure(...)`, for each place whose `where` starts with an identifier that `symbols(repo, file)` defines, one line `"<file> <name> (line N): called by <a>, <b>; tests: <t1>, <t2>|none found"`; caps from Global Constraints; section capped at 2,500 characters. `scout()` calls it after `link_named`. `for_prompt()` adds the section after "Where each one happens". `loop.py` passes `log=lambda t: job.log(t)`.
+- [ ] **Step 3: Implement.** `add_uses`: when `graph.available(s)` and `graph.ensure(...)`, for each place whose `where` starts with an identifier that `symbols(repo, file)` defines, one line `"<file> <name> (line N): called by <a>, <b>; tests: <t1>, <t2>|none found"`; caps from Global Constraints; section capped at 2,500 characters. `scout()` calls it after `link_named` and logs `code graph: <n> callers, <m> tests for the Scout` (the Checker logs the same for its section). `for_prompt()` adds the section after "Where each one happens". `loop.py` passes `log=lambda t: job.log(t)`.
 - [ ] **Step 4: Run** `app\test_loop.py`, `app\test_graph.py` → PASS.
 - [ ] **Step 5: Commit** `app/team/scout.py app/team/loop.py app/test_loop.py` — "Coding team: Scout shows callers and tests from the code graph".
 
