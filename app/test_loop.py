@@ -103,6 +103,22 @@ try:
     body = "\n".join(many.uses)
     check("add_uses: the section stays within 2500 characters", 0 < len(many.uses) < 60 and len(many.for_prompt()) > 0
           and len(scout.uses_section(many.uses)) <= 2500, str(len(scout.uses_section(many.uses))))
+    ens: list = []
+    graph.ensure = lambda s, repo, log=None: ens.append(1) or True
+    for where, want in (("in shipping()", ["shipping"]), ("function shipping()", ["shipping"]),
+                        ("Cart.shipping", ["shipping"]), ("the whole file", [])):
+        lg2: list[str] = []
+        ens.clear()
+        q = scout.ContextPack(requirements=["x"], files=["src/cart.js"],
+                              places=[{"requirement": 1, "file": "src/cart.js", "where": where}])
+        scout.add_uses(sf, q, src, log=lg2.append)
+        got = [u.split()[1] for u in q.uses]
+        check(f"add_uses: where {where!r} -> {want}", got == want, str(q.uses))
+        if not want:
+            check("add_uses: nothing resolved: no ensure, no log line", ens == [] and lg2 == [], str((ens, lg2)))
+    check("uses_section: no line fits -> empty", scout.uses_section(["x" * 3000]) == "")
+    check("for_prompt: no heading over an empty section",
+          "code graph" not in scout.ContextPack(requirements=["x"], files=["a"], uses=["x" * 3000]).for_prompt())
     graph.ensure = lambda s, repo, log=None: False
     off = scout.ContextPack(requirements=["x"], files=["src/cart.js"],
                             places=[{"requirement": 1, "file": "src/cart.js", "where": "shipping (line 3)"}])

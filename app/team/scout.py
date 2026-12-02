@@ -75,7 +75,7 @@ class ContextPack:
                        + "\n".join(f"- R{p.get('requirement', '?')} → {p.get('file', '?')}"
                                    + (f": {p['where']}" if p.get("where") else "")
                                    + (f" — {p['change']}" if p.get("change") else "") for p in self.places))
-        if self.uses:
+        if self.uses and uses_section(self.uses):
             out.append(uses_section(self.uses))
         if self.notes:
             out.append(f"Notes from the Scout: {self.notes}")
@@ -89,7 +89,7 @@ def uses_section(uses: list[str]) -> str:
         if len(text) + 1 + len(line) + 2 > USES_CHARS:
             break
         text += "\n- " + line
-    return text
+    return text if text != USES_HEADER else ""
 
 
 def outline(repo: Path, rel: str) -> tuple[int, list[str]]:
@@ -175,27 +175,32 @@ def add_uses(s: Settings, pack: ContextPack, repo: Path, log: Callable[[str], No
     """Fills pack.uses from the code graph: for each place that names a function the file defines, who calls it
     and which tests reach it. Extra context only: nothing else in the pack changes, and with the graph off or
     unusable nothing happens."""
-    if not graph.available(s) or not graph.ensure(s, repo, log):
+    if not graph.available(s):
         return
     defs: dict[str, dict[str, int]] = {}
-    seen: set[tuple[str, str]] = set()
-    n_callers = n_tests = 0
+    targets: list[tuple[str, str, int]] = []
     for p in pack.places:
         rel = str(p.get("file") or "").replace("\\", "/")
-        m = re.match(r"\s*([A-Za-z_]\w*)", str(p.get("where") or ""))
-        if not rel or not m:
+        if not rel:
             continue
         if rel not in defs:
             defs[rel] = dict(symbols(repo, rel))
-        name = m.group(1)
-        if name not in defs[rel] or (rel, name) in seen:
-            continue
-        seen.add((rel, name))
+        # first word of "where" the file defines; "Cart.shipping" counts as shipping
+        for chain in re.findall(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", str(p.get("where") or "")):
+            name = chain.rsplit(".", 1)[-1]
+            if name in defs[rel]:
+                if all((rel, name) != (r, n) for r, n, _ in targets):
+                    targets.append((rel, name, defs[rel][name]))
+                break
+    if not targets or not graph.ensure(s, repo, log):
+        return
+    n_callers = n_tests = 0
+    for rel, name, line in targets:
         callers = graph.callers(s, repo, rel, name, log)[:graph.MAX_CALLERS]
         tests = graph.tests_for(s, repo, rel, name, log)[:graph.MAX_TESTS]
         n_callers += len(callers)
         n_tests += len(tests)
-        pack.uses.append(f"{rel} {name} (line {defs[rel][name]}): called by "
+        pack.uses.append(f"{rel} {name} (line {line}): called by "
                          + (", ".join(str(u) for u in callers) or "none found")
                          + "; tests: " + (", ".join(tests) or "none found"))
     if log is not None:
