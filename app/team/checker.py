@@ -28,6 +28,7 @@ MAX_FIX = 15
 DIFF_CHARS = 20000
 GRAPH_CHARS = 2500
 GRAPH_NOTE = "Context only: judge this step's requirements; ask for changes here only if this step broke them."
+GRAPH_FOR_BUILDER = "For reference (from the code graph; change these only if a FIX item asks):"
 GRAPH_HEADER = "Code outside this step that uses what it changed (from the code graph; it can miss some):"
 CODE_EXT = set(scout.OUTLINE)   # the file kinds the code graph reads
 
@@ -64,9 +65,15 @@ class Verdict:
         if self.probe_code:
             out.append("\nThe Checker's probe tests (they are not in the repository; they show the failing cases):\n"
                        f"```\n{self.probe_code}\n```\nWhat failed when they ran:\n```\n{self.probe_details}\n```")
-        if self.graph:
-            out.append("\n" + self.graph)
+        graph_part = self.builder_graph() if self.graph else ""
+        if graph_part:
+            out.append("\n" + graph_part)
         return "\n".join(out)
+
+    def builder_graph(self) -> str:
+        """The graph section as the Builder gets it: its own first line, without the note written for the Checker."""
+        lines = [ln for ln in self.graph.splitlines() if ln.strip() != GRAPH_NOTE]
+        return "\n".join([GRAPH_FOR_BUILDER, *lines]) if any(ln.strip() for ln in lines) else ""
 
 
 def step_diff(repo: Path, since: str) -> str:
@@ -294,7 +301,8 @@ def check(s: Settings, job: jobs.Job, step: str, requirements: list[str], since:
         # the second try answers without thinking: an empty first answer means it thought past its budget
         a = llm.ask(s, "checker", PROMPT, user if attempt == 1 else
                     user + "\n\nAnswer now, in exactly the asked form: one line per requirement, then VERDICT.",
-                    max_tokens=24000 if attempt == 1 else 6000, temperature=0.1, think=attempt == 1)
+                    max_tokens=24000 if attempt == 1 else 6000, temperature=0.1, think=attempt == 1,
+                    log=lambda t: job.log(t))
         v = parse(a.text, len(requirements))
         v.by = llm.model_for(s, "checker")
         name = f"{len(list(folder.glob('*.md'))) + 1:02d}-round-{round_no}" + ("" if attempt == 1 else "-retry")

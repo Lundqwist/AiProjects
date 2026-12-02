@@ -190,10 +190,17 @@ check("Checker: the copied template line is not a PASS", v.verdict == "FIX" and 
 check("Checker: no verdict and requirements missing is no verdict", checker.parse("hmm", 2).verdict == "")
 
 # the code graph section of the Checker and what the Builder gets on a FIX round
-_gsec = "Code outside this step that uses what it changed (from the code graph; it can miss some):\n- summary (src/cart.js:36) calls shipping"
+_gsec = ("Code outside this step that uses what it changed (from the code graph; it can miss some):\n"
+         "- summary (src/cart.js:36) calls shipping\nTests that cover it: none found\n" + checker.GRAPH_NOTE)
 v = checker.Verdict("FIX", fix_list=["summary ignores FREESHIP"], by="the model", graph=_gsec)
-check("fix_text carries the graph section", v.fix_text().endswith("- summary (src/cart.js:36) calls shipping"), v.fix_text())
+check("fix_text carries the graph section without the Checker's note",
+      v.fix_text().endswith("- summary (src/cart.js:36) calls shipping\nTests that cover it: none found")
+      and checker.GRAPH_NOTE not in v.fix_text(), v.fix_text())
+check("fix_text: the Builder's own first line opens the graph section",
+      "\n\n" + checker.GRAPH_FOR_BUILDER + "\n" + checker.GRAPH_HEADER + "\n- summary" in v.fix_text(), v.fix_text())
 check("fix_text: the FIX items come before the graph section", v.fix_text().index("1. summary ignores") < v.fix_text().index("code graph"))
+check("fix_text: a graph holding only the note adds nothing",
+      checker.Verdict("FIX", fix_list=["x"], by="m", graph=checker.GRAPH_NOTE).fix_text() == "The Checker (m) found:\n1. x")
 check("no graph: fix_text unchanged", "code graph" not in checker.Verdict("FIX", fix_list=["x"], by="m").fix_text()
       and checker.Verdict("FIX", fix_list=["x"], by="m").fix_text() == "The Checker (m) found:\n1. x")
 
@@ -505,7 +512,9 @@ _p = seen_g[0] if seen_g else ""
 check("check(): the graph section comes after the diff, the caller's file is read whole, the Verdict carries it",
       "- total (src/user.js:2) calls sum" in _p and _p.index("```\n\n" + checker.GRAPH_HEADER) < _p.index("- total (src/user.js")
       and "--- src/user.js ---" in _p and vg.graph.endswith("Tests that cover it: none found\n" + checker.GRAPH_NOTE)
-      and vg.fix_text().endswith(vg.graph), _p[-800:])
+      and checker.GRAPH_NOTE in _p
+      and vg.fix_text().endswith(checker.GRAPH_FOR_BUILDER + "\n" + vg.graph[:-len("\n" + checker.GRAPH_NOTE)])
+      and checker.GRAPH_NOTE not in vg.fix_text(), _p[-800:])
 check("check(): graph off -> no section in the prompt, nothing on the Verdict",
       len(seen_g) == 2 and "code graph" not in seen_g[1] and vo.graph == "" and "code graph" not in vo.fix_text())
 
@@ -555,6 +564,74 @@ finally:
     wb_ai.ask = real_ask
     graph.available, graph.ensure, graph.impact = _greal
 check("graph_section raising: the check goes on without a section", vb.verdict == "PASS" and vb.graph == "", f"{vb.verdict} {vb.graph!r}")
+
+# the Scout's graph section failing can't fail the Scout: the pack stays as the model gave it
+_real_add = scout.add_uses
+lg_s: list[str] = []
+scout.add_uses = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("graph boom"))
+wb_ai.ask = lambda s_, m, **k: wb_ai.Answer(SCOUT, "scout", "here")
+try:
+    ps = scout.scout(s, client, "Make sum add", ["src/sum.js", "test/sum.test.js"], set(), log=lg_s.append)
+finally:
+    wb_ai.ask = real_ask
+    scout.add_uses = _real_add
+check("Scout: add_uses raising -> the pack is kept, one 'code graph:' line",
+      ps.ok and ps.uses == [] and lg_s == ["code graph: the Scout's section failed (graph boom)"], f"{ps.ok} {lg_s}")
+
+# an Ollama error in a team model call is an empty answer, logged; the callers' own retry paths take over
+import ollama  # noqa: E402
+_err = ollama.ResponseError("prediction aborted, token repeat limit reached", 500)
+lg_o: list[str] = []
+wb_ai.ask = lambda s_, m, **k: (_ for _ in ()).throw(_err)
+try:
+    ao = llm.ask(s, "checker", "sys", "user", log=lg_o.append)
+finally:
+    wb_ai.ask = real_ask
+check("llm.ask: Ollama ResponseError -> empty Answer, logged with the error text",
+      isinstance(ao, wb_ai.Answer) and ao.text == "" and len(lg_o) == 1
+      and "token repeat limit reached" in lg_o[0] and lg_o[0].startswith("checker:"), f"{ao!r} {lg_o}")
+
+seq: list = []
+
+
+def flaky(answers):
+    def f(s_, m, **k):
+        seq.append(1)
+        a = answers[len(seq) - 1]
+        if isinstance(a, Exception):
+            raise a
+        return wb_ai.Answer(a, "m", "here")
+    return f
+
+
+seq.clear()
+lg_o = []
+wb_ai.ask = flaky([_err, SCOUT])
+try:
+    po = scout.scout(s, client, "Make sum add", ["src/sum.js", "test/sum.test.js"], set(), log=lg_o.append)
+finally:
+    wb_ai.ask = real_ask
+check("Scout: an Ollama error on the first try -> the retry answers", po.ok and len(seq) == 2
+      and any("token repeat limit" in x for x in lg_o), f"{po.ok} {len(seq)} {lg_o}")
+
+sg.team_graph = False
+seq.clear()
+wb_ai.ask = flaky([_err, "R1: DONE - ok\nVERDICT: PASS"])
+try:
+    vc = checker.check(sg, job, "x", ["sum adds"], big_head)
+finally:
+    wb_ai.ask = real_ask
+check("Checker: an Ollama error on the first try -> the second try's verdict", vc.verdict == "PASS" and len(seq) == 2,
+      f"{vc.verdict} {len(seq)}")
+seq.clear()
+wb_ai.ask = flaky([_err, _err])
+try:
+    vc2 = checker.check(sg, job, "x", ["sum adds"], big_head)
+finally:
+    wb_ai.ask = real_ask
+check("Checker: Ollama errors on both tries -> ASK, the job goes on", vc2.verdict == "ASK" and len(seq) == 2
+      and "Ollama: prediction aborted" in job.log_path.read_text(encoding="utf-8"), vc2.verdict)
+sg.team_graph = True
 
 ref = TMP / "ref"
 (ref / "src" / "Controllers").mkdir(parents=True)

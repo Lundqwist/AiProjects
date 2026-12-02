@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -203,6 +204,28 @@ def run_job_team(s: Settings, job_dir: Path, work: Path, tries: int) -> dict:
     return result
 
 
+def run_safely(run_one, s: Settings, job_dir: Path, work: Path, tries: int) -> dict:
+    """One run; an exception in it is that run failing, not the bake-off ending: the result says
+    "error": "<type>: <message>" and the traceback goes beside the run's work folder (<work>-error.txt)."""
+    try:
+        return run_one(s, job_dir, work, tries)
+    except Exception as e:  # noqa: BLE001 - one broken run must not end the rest
+        try:
+            name = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))["name"]
+        except (OSError, ValueError, KeyError, TypeError):
+            name = job_dir.name
+        error = f"{type(e).__name__}: {e}"
+        where: Path | None = work.parent / f"{work.name}-error.txt"
+        try:
+            where.parent.mkdir(parents=True, exist_ok=True)
+            where.write_text(traceback.format_exc(), encoding="utf-8")
+        except OSError:
+            where = None
+        print(f"    ERROR, counted as failed: {error}" + (f" (traceback: {where})" if where else ""), flush=True)
+        return {"job": name, "passed": False, "passed_on_try": None, "tries": [], "model_seconds": 0,
+                "error": error}
+
+
 def unload(model: str) -> None:
     subprocess.run(["ollama", "stop", model], capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
@@ -241,10 +264,10 @@ def main() -> None:
             for job_dir in jobs:
                 print(f"[{datetime.now():%H:%M:%S}] {model} · {job_dir.name} · run {rep} …", flush=True)
                 work = run_dir / model.replace(":", "_") / f"{job_dir.name}-run{rep}"
-                r = run_one(s, job_dir, work, args.tries)
+                r = run_safely(run_one, s, job_dir, work, args.tries)
                 r.update(model=model, run=rep, pipeline=args.pipeline, graph=graph)
                 results.append(r)
-                state = f"PASS on try {r['passed_on_try']}" if r["passed"] else "FAIL"
+                state = f"PASS on try {r['passed_on_try']}" if r["passed"] else "FAIL (error)" if r.get("error") else "FAIL"
                 print(f"    {state} · model {r['model_seconds']} s", flush=True)
                 (run_dir / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
         unload(model)

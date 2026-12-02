@@ -75,8 +75,9 @@ class ContextPack:
                        + "\n".join(f"- R{p.get('requirement', '?')} → {p.get('file', '?')}"
                                    + (f": {p['where']}" if p.get("where") else "")
                                    + (f" — {p['change']}" if p.get("change") else "") for p in self.places))
-        if self.uses and uses_section(self.uses):
-            out.append(uses_section(self.uses))
+        uses = uses_section(self.uses) if self.uses else ""
+        if uses:
+            out.append(uses)
         if self.notes:
             out.append(f"Notes from the Scout: {self.notes}")
         return "\n\n".join(out)
@@ -284,10 +285,16 @@ def scout(s: Settings, repo: Path, step: str, files: list[str], protected: set[s
     for attempt in (1, 2):
         a = llm.ask(s, "scout", system, user if attempt == 1 else
                     user + "\n\nYour last answer couldn't be used (" + "; ".join(pack.problems)
-                    + "). Answer with the JSON object only.", max_tokens=3000)
+                    + "). Answer with the JSON object only.", max_tokens=3000, log=log)
         pack = parse(a.text, files)
         if pack.ok:
             break
     link_named(pack, repo, files)
-    add_uses(s, pack, repo, log)
+    uses_before = list(pack.uses)
+    try:
+        add_uses(s, pack, repo, log)
+    except Exception as e:   # extra context only: never fails the Scout
+        pack.uses = uses_before
+        if log is not None:
+            log(f"code graph: the Scout's section failed ({e})")
     return pack

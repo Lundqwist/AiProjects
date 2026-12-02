@@ -2,7 +2,8 @@
 
 Extra context for the Scout and the Checker, never a requirement. A missing program, a time-out, a failing
 command or an answer that isn't JSON gives an empty result and one log line starting "code graph:"; nothing
-raises. Paths come back relative to the repository, with forward slashes. The graph lives in the job repo's
+raises. A repo whose graph can't be built is switched off for the rest of the process (one log line). Paths
+come back relative to the repository, with forward slashes. The graph lives in the job repo's
 `.code-review-graph\\` folder, which is added to `.git\\info\\exclude` so it never reaches a commit.
 """
 from __future__ import annotations
@@ -21,6 +22,9 @@ MAX_CALLERS, MAX_TESTS = 15, 10
 FOLDER = ".code-review-graph"
 LogFn = Callable[[str], None] | None
 _logged: set[tuple[str, str]] = set()   # (repo, reason): "not available" is said once per process
+# repos whose graph couldn't be built: switched off for the rest of the process, so a build that keeps timing out
+# costs its time once, not at every Scout and Checker round (the graph only adds context, it must not slow jobs)
+_broken: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -49,15 +53,24 @@ def available(s) -> bool:
     return bool(s.team_graph) and executable(s) is not None
 
 
+def _key(repo: Path) -> str:
+    try:
+        where = str(Path(repo).resolve())
+    except (OSError, RuntimeError, ValueError):
+        where = str(repo)
+    return os.path.normcase(where)
+
+
+def broken(repo: Path) -> bool:
+    """True when the graph for this repo failed to build earlier in this process (it stays off)."""
+    return _key(repo) in _broken
+
+
 def _say(log: LogFn, repo: Path, reason: str, once: bool = False) -> None:
     if log is None:
         return
     if once:
-        try:
-            where = str(Path(repo).resolve())
-        except (OSError, RuntimeError, ValueError):
-            where = str(repo)
-        key = (os.path.normcase(where), reason)
+        key = (_key(repo), reason)
         if key in _logged:
             return
         _logged.add(key)
@@ -71,6 +84,8 @@ def _run(s, repo: Path, args: list[str], timeout: int, log: LogFn):
         return None
     if exe is None:
         _say(log, repo, "not available (command not found)", once=True)
+        return None
+    if broken(repo):
         return None
     try:
         r = subprocess.run([str(exe), *args], cwd=str(repo), env=runner.clean_env(), capture_output=True,
@@ -157,19 +172,33 @@ def ensure(s, repo: Path, log: LogFn = None) -> bool:
     if executable(s) is None:
         _say(log, repo, "not available (command not found)", once=True)
         return False
+    if broken(repo):
+        return False
     _exclude(repo, log)
     build = ["build", "-q", "--repo", str(repo)]
     if (repo / FOLDER).exists():
         if _run(s, repo, ["update", "--repo", str(repo)], UPDATE_TIMEOUT, log) is not None:
             return True
         # a half-built folder (a timed-out build) must not stay broken: one full build before giving up
-    return _run(s, repo, build, BUILD_TIMEOUT, log) is not None
+    if _run(s, repo, build, BUILD_TIMEOUT, log) is not None:
+        return True
+    _broken.add(_key(repo))
+    _say(log, repo, "the graph couldn't be built, so it is switched off for this job", once=True)
+    return False
 
 
 def _rel(repo: Path, p: str) -> str | None:
     try:
         return Path(p).resolve().relative_to(repo.resolve()).as_posix()
     except (ValueError, OSError):
+        return None
+
+
+def _line(v) -> int | None:
+    """A record's line number; None when it isn't a number (the record is skipped)."""
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
         return None
 
 
@@ -186,7 +215,10 @@ def callers(s, repo: Path, file: str, name: str, log: LogFn = None) -> list[Use]
         rel = _rel(repo, str(r.get("file_path", "")))
         if rel is None or r.get("is_test"):
             continue
-        u = Use(rel, str(r.get("name", "")), int(r.get("line_start") or 0))
+        line = _line(r.get("line_start"))
+        if line is None:
+            continue
+        u = Use(rel, str(r.get("name", "")), line)
         if u not in out:
             out.append(u)
     return out[:MAX_CALLERS]
@@ -227,7 +259,8 @@ def impact(s, repo: Path, files: list[str], log: LogFn = None) -> Impact:
             if rel not in res.tests:
                 res.tests.append(rel)
         elif rel not in inside and n.get("qualified_name") in called_by and len(res.callers) < MAX_CALLERS:
-            res.callers.append((Use(rel, str(n.get("name", "")), int(n.get("line_start") or 0)),
-                                called_by[n["qualified_name"]]))
+            line = _line(n.get("line_start"))
+            if line is not None:
+                res.callers.append((Use(rel, str(n.get("name", "")), line), called_by[n["qualified_name"]]))
     res.tests = res.tests[:MAX_TESTS]
     return res

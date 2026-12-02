@@ -154,6 +154,77 @@ for label, code, patch_timeout in (("not json", "print('not json')", False),
     check(f"fake {label}: log lines start 'code graph:'", len(logs) == 3 and all(x.startswith("code graph:") for x in logs),
           str(logs))
 
+# the breaker: a build that times out switches the graph off for that repo for the rest of the process
+graph_calls: list[str] = []
+
+
+def counting(code: str):
+    def run(cmd, **kw):
+        if cmd and Path(str(cmd[0])) == Path(sys.executable):   # the graph command (git calls pass through)
+            graph_calls.append(cmd[1])
+            return real_run([sys.executable, "-c", code], **kw)
+        return real_run(cmd, **kw)
+    return run
+
+
+brk = make_repo("breaker")
+logs = []
+old_build = graph.BUILD_TIMEOUT
+graph.BUILD_TIMEOUT = 1
+graph.subprocess.run = counting("import time; time.sleep(5)")
+try:
+    first = graph.ensure(fk, brk, log=logs.append)
+    n_first = list(graph_calls)
+    second = graph.ensure(fk, brk, log=logs.append)
+    c2 = graph.callers(fk, brk, "src/cart.js", "shipping", log=logs.append)
+    t2 = graph.tests_for(fk, brk, "src/cart.js", "shipping", log=logs.append)
+    i2 = graph.impact(fk, brk, ["src/cart.js"], log=logs.append)
+finally:
+    graph.subprocess.run = real_run
+    graph.BUILD_TIMEOUT = old_build
+check("breaker: a timed-out build -> ensure False, one build call", first is False and n_first == ["build"], str(n_first))
+check("breaker: second ensure and the queries make no subprocess call", second is False and graph_calls == ["build"]
+      and c2 == [] and t2 == [] and i2.callers == [] and i2.tests == [], str(graph_calls))
+check("breaker: one 'switched off for this job' line, all lines 'code graph:'",
+      sum("switched off for this job" in x for x in logs) == 1 and all(x.startswith("code graph:") for x in logs)
+      and graph.broken(brk), str(logs))
+check("breaker: other repos are not switched off", not graph.broken(repo))
+
+# update fails and the fallback build fails too: switched off as well
+brk2 = make_repo("breaker2")
+(brk2 / graph.FOLDER).mkdir()
+graph_calls.clear()
+logs = []
+graph.subprocess.run = counting("import sys; sys.exit(3)")
+try:
+    a = graph.ensure(fk, brk2, log=logs.append)
+    b = graph.ensure(fk, brk2, log=logs.append)
+finally:
+    graph.subprocess.run = real_run
+check("breaker: update + fallback build failing -> off after one try each", a is False and b is False
+      and graph_calls == ["update", "build"] and graph.broken(brk2), str(graph_calls))
+
+# records whose line number isn't a number are skipped, the rest kept
+okf = make_repo("lines")
+cart = (okf / "src" / "cart.js").resolve().as_posix()
+code = ("import json; print(json.dumps({'results': [{'file_path': %r, 'name': 'bad', 'line_start': 'abc'}, "
+        "{'file_path': %r, 'name': 'good', 'line_start': 12}], "
+        "'changed_nodes': [{'qualified_name': 'm::shipping', 'name': 'shipping', 'kind': 'Function'}], "
+        "'edges': [{'kind': 'CALLS', 'source': 'u::bad', 'target': 'm::shipping'}, "
+        "{'kind': 'CALLS', 'source': 'u::good', 'target': 'm::shipping'}], "
+        "'impacted_nodes': [{'qualified_name': 'u::bad', 'name': 'bad', 'kind': 'Function', 'file_path': %r, "
+        "'line_start': [1]}, {'qualified_name': 'u::good', 'name': 'good', 'kind': 'Function', 'file_path': %r, "
+        "'line_start': '7'}]}))") % (cart, cart, cart, cart)
+graph.subprocess.run = fake(code)
+try:
+    cl = graph.callers(fk, okf, "src/money.js", "formatSEK")
+    im2 = graph.impact(fk, okf, ["src/money.js"])
+finally:
+    graph.subprocess.run = real_run
+check("non-numeric line_start: callers skip the record", [(u.name, u.line) for u in cl] == [("good", 12)], str(cl))
+check("non-numeric line_start: impact skips the record",
+      [(u.name, u.line, f) for u, f in im2.callers] == [("good", 7, "shipping")], str(im2.callers))
+
 shutil.rmtree(TMP, ignore_errors=True)
 print()
 if failures:

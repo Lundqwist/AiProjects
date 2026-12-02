@@ -308,6 +308,45 @@ except FileNotFoundError:
     check("a missing source is refused and leaves no folder", not (TMP / "Jobs" / "x").exists()
           or not any((TMP / "Jobs" / "x").iterdir()))
 
+# a client folder (not git) that already has a code graph folder: it isn't copied into the job, and a graph built
+# later in the job's repo never shows up in git status
+plain = TMP / "plain-client"
+(plain / ".code-review-graph").mkdir(parents=True)
+(plain / ".code-review-graph" / "graph.db").write_bytes(b"x")
+(plain / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+job3 = jobs.create(TMP / "Jobs", "Acme AB", "Graph folder", str(plain))
+check("a client's .code-review-graph folder isn't copied into the job",
+      (job3.repo / "index.js").exists() and not (job3.repo / ".code-review-graph").exists()
+      and ".code-review-graph" not in jobs.git(job3.repo, "ls-files"))
+(job3.repo / ".code-review-graph").mkdir()
+(job3.repo / ".code-review-graph" / "graph.db").write_bytes(b"y")
+ex = (job3.repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+check("the job's local exclude has the graph folder from the start",
+      ".code-review-graph/" in ex.splitlines() and jobs.git(job3.repo, "status", "--porcelain") == "",
+      jobs.git(job3.repo, "status", "--porcelain"))
+
+# the bake-off: an exception in one run is that run failing, not the bake-off ending
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "05-eval" / "golden-jobs"))
+import bakeoff  # noqa: E402
+from wb_settings import Settings  # noqa: E402
+golden = Path(bakeoff.__file__).resolve().parent / "web-02-shop-cart"
+work = TMP / "bake" / "m" / "web-02-shop-cart-run1"
+
+
+def boom(s, job_dir, work, tries):
+    raise RuntimeError("prediction aborted")
+
+
+rb = bakeoff.run_safely(boom, Settings(), golden, work, 1)
+err_file = work.parent / f"{work.name}-error.txt"
+check("bake-off: a run that raises is recorded as failed with its error",
+      rb["passed"] is False and rb["error"] == "RuntimeError: prediction aborted" and rb["tries"] == []
+      and rb["job"] == json.loads((golden / "job.json").read_text(encoding="utf-8"))["name"], str(rb))
+check("bake-off: the traceback is kept beside the run", err_file.exists()
+      and "RuntimeError: prediction aborted" in err_file.read_text(encoding="utf-8"))
+ok_run = bakeoff.run_safely(lambda s, j, w, t: {"job": "x", "passed": True}, Settings(), golden, work, 1)
+check("bake-off: a run that works is passed through", ok_run == {"job": "x", "passed": True})
+
 shutil.rmtree(TMP, ignore_errors=True)
 if failures:
     print("\n" + "\n".join(failures))

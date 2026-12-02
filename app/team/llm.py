@@ -8,6 +8,9 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+from typing import Callable
+
+import ollama
 
 import wb_ai
 from wb_settings import Settings
@@ -25,16 +28,26 @@ def model_for(s: Settings, role: str) -> str:
 
 
 def ask(s: Settings, role: str, system: str, user: str, *, max_tokens: int = 8000,
-        temperature: float = 0.2, think: bool = True) -> wb_ai.Answer:
+        temperature: float = 0.2, think: bool = True, log: Callable[[str], None] | None = None) -> wb_ai.Answer:
     """think=False answers at once even with a thinking model: a qwen3 that thinks past its token budget
-    returns no answer at all (Day 4: twice in three cart runs)."""
+    returns no answer at all (Day 4: twice in three cart runs).
+
+    An Ollama error (seen: "prediction aborted, token repeat limit reached (status code: 500)" from a Checker that
+    repeated itself) gives an empty answer, logged with the error text, so the caller's own path for an unusable
+    answer takes over (the Scout's retry, the Checker's second try and its ASK) instead of the job stopping."""
     key, field = ROLES[role]
     if not think:
         key = "code"   # wb_ai sends think=False for every expert but the reasoning one
     expert_setting = wb_ai.EXPERTS[key].setting
-    local = dataclasses.replace(s, online_mode="off", **{expert_setting: model_for(s, role)})
-    return wb_ai.ask(local, [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                     task="code", expert=key, big=False, temperature=temperature, max_tokens=max_tokens)
+    model = model_for(s, role)
+    local = dataclasses.replace(s, online_mode="off", **{expert_setting: model})
+    try:
+        return wb_ai.ask(local, [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                         task="code", expert=key, big=False, temperature=temperature, max_tokens=max_tokens)
+    except ollama.ResponseError as e:
+        msg = f"{role}: the model failed, an empty answer is used (Ollama: {e})"
+        (log or (lambda t: print(t, flush=True)))(msg)
+        return wb_ai.Answer("", f"{role} ({model})", "on this PC", notes=[msg])
 
 
 def first_json(text: str) -> dict | None:
