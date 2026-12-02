@@ -30,6 +30,7 @@ class Conversation:
     turns: list = field(default_factory=list)      # [who, text, info]: what the screen shows
     history: list = field(default_factory=list)    # the assistant's messages, without its instructions
     groups: list = field(default_factory=list)     # tool groups the last answer used (for follow-ups)
+    movie: dict = field(default_factory=dict)      # a movie being planned here (wb_movie_studio), {} = none
 
     @property
     def empty(self) -> bool:

@@ -18,7 +18,7 @@ import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import QObject, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QTextBrowser, QVBoxLayout, QWidget)
 
 import voice
@@ -29,6 +29,7 @@ import wb_brain
 import wb_code
 import wb_conversations
 import wb_create
+import wb_movie_studio
 import wb_notify
 import wb_spotify
 import wb_spotify_tools
@@ -323,7 +324,9 @@ class ChatTab(QWidget):
         self.timer = QTimer(self, interval=50, timeout=self._update_meter)
         wb_notify.subscribe(self._from_job)
         self.apply_settings()
-        if self.s.conversation_id:  # carry on with the conversation open when the program closed
+        # Every start is a new, empty conversation (old ones are in the list on the right); carrying on with
+        # the last one is a setting, because it made new movie requests continue old conversations
+        if self.s.conversation_id and self.s.reopen_last_conversation:
             last = wb_conversations.load(self.s, self.s.conversation_id)
             if last and not last.archived:
                 self._show_conversation(last)
@@ -573,8 +576,10 @@ class ChatTab(QWidget):
         previous = list(self.previous_groups)
         brain = self.brain_on()
         folder = Path(s.code_projects_dir)
+        conv = self.conv  # the turn belongs to this conversation, even if another is opened meanwhile
 
         def work(emit):
+            wb_notify.set_origin(conv.id)  # jobs started in this turn report back to this conversation
             # The whole turn is one run in the AI activity window
             title = "Chat: (listening)" if audio is not None else f"Chat: {text}"
             with wb_trace.run(title, "chat") as tr:
@@ -611,6 +616,7 @@ class ChatTab(QWidget):
             else:
                 said, lng = text, known_lang or guess_language(text, "en")
             emit(("you", said, f"{'spoken' if spoken else 'typed'}, {'Swedish' if lng == 'sv' else 'English'}"))
+            wb_create.set_request(said)  # "…and save it in D:\Pictures": the create tools look here too
             if brain:  # "No, I meant…": kept for the daily rule learning
                 try:
                     wb_brain.note_correction(said, _last_answer(bot.history), "chat")
@@ -619,7 +625,7 @@ class ChatTab(QWidget):
             t1 = time.time()
             emit("Thinking…")
             answer, info, used_groups, files = self._answer(bot, said, lng, spoken, on_groups, previous, brain,
-                                                            folder, emit)
+                                                            folder, emit, conv)
             t2 = time.time()
             took = f"{'speech to text ' + format(t1 - t0, '.1f') + ' s · ' if spoken else ''}answer {t2 - t1:.1f} s"
             emit(("bot", answer, f"{info} · {took}"))
@@ -694,10 +700,43 @@ class ChatTab(QWidget):
                           pool=self.pool)
 
     def _answer(self, bot, said: str, lang: str, spoken: bool, on_groups: list[str], previous: list[str],
-                brain: bool, folder: Path, emit) -> tuple[str, str, list[str], list]:
+                brain: bool, folder: Path, emit, conv=None) -> tuple[str, str, list[str], list]:
         """(answer, who/how line, tool groups used, files written) for one message. Runs on the turn's thread."""
+        conv = conv or self.conv
         route = wb_abilities.pick(said, on_groups, previous)
         tool_groups = [g for g in route.groups if g != "expert"]
+        movie = self._movie_answer(bot, said, lang, spoken, on_groups, tool_groups, emit, conv)
+        if movie:
+            return movie
+        result = self._answer_rest(bot, said, lang, spoken, route, tool_groups, brain, folder, emit)
+        handed = wb_movie_studio.take_handed(conv.id)  # the assistant's make_movie tool asked questions
+        if handed:
+            conv.movie = handed
+        return result
+
+    def _movie_answer(self, bot, said: str, lang: str, spoken: bool, on_groups: list[str], tool_groups: list[str],
+                      emit, conv):
+        """A movie request, or the answer to the movie studio's questions, goes straight to the studio
+        (wb_movie_studio), with only this conversation's words: never the assistant's own retelling."""
+        if "movies" not in on_groups:
+            return None
+        planning = bool(conv.movie)
+        other = [g for g in tool_groups if g not in ("movies", "web", "create")]
+        if planning and other and not wb_movie_studio.is_movie_request(said):
+            return None  # something else in between (the TV, a task): the plan waits
+        if not planning and not wb_movie_studio.is_movie_request(said):
+            return None
+        wb_trace.event("route", "To the movie studio", why="answer to its questions" if planning else "a movie request")
+        r = wb_movie_studio.turn(self.s, conv.movie or None, said, spoken, conv.id, emit)
+        conv.movie = r.state or {}
+        hint = (wb_abilities.SPEAK if spoken else wb_abilities.TYPE).get(lang, "")
+        bot.history.append({"role": "user", "content": said + (f"\n\n{hint}" if hint else "")})
+        bot.history.append({"role": "assistant", "content": r.text})
+        bot.last_steps = r.steps
+        return r.text, r.info, ["movies"], []
+
+    def _answer_rest(self, bot, said: str, lang: str, spoken: bool, route, tool_groups: list[str], brain: bool,
+                     folder: Path, emit) -> tuple[str, str, list[str], list]:
         expert, why_expert = wb_ai.route(said)
         # Straight to an expert when no tool is called for, or only Code and the files can be shown here
         direct = expert != "general" and (not tool_groups or (tool_groups == ["code"] and not spoken))
@@ -722,8 +761,17 @@ class ChatTab(QWidget):
         return self._assistant_answer(bot, asked, said, lang, spoken, route, brain, steps)
 
     def _brain_block(self, said: str) -> tuple[str, list]:
+        """The user's rules and related notes for one message. In "asked" memory mode (the default) every
+        conversation starts clean: only the rules the user wrote themselves, and notes only when they ask."""
+        if self.s.memory_mode == "always":
+            hits = wb_brain.relevant(said, k=4)
+            return wb_brain.context() + wb_brain.facts_block(hits), hits
+        if not wb_brain.wants_recall(said):
+            wb_trace.event("recall", "The brain was not searched",
+                           why="every conversation starts clean; say “remember…” or “like last time” to use it")
+            return wb_brain.own_context(), []
         hits = wb_brain.relevant(said, k=4)
-        return wb_brain.context() + wb_brain.facts_block(hits), hits
+        return wb_brain.own_context() + wb_brain.facts_block(hits), hits
 
     def _assistant_answer(self, bot, asked: str, said: str, lang: str, spoken: bool, route, brain: bool,
                           steps: list | None = None):
@@ -733,7 +781,8 @@ class ChatTab(QWidget):
         steps = list(steps or [])
         if brain:
             block, hits = self._brain_block(said)
-            system += "\n" + wb_brain.VOICE_SYSTEM + block
+            system += "\n" + (wb_brain.VOICE_SYSTEM if self.s.memory_mode == "always"
+                              else wb_brain.VOICE_SYSTEM_ASKED) + block
             if hits:
                 steps.append(("recall", {"question": said}))
         bot.history[0]["content"] = system
@@ -792,10 +841,23 @@ class ChatTab(QWidget):
         return text, info, ["code"] if changes else [], changes
 
     # ---- background jobs, streaming and files -----------------------------------------------------
-    def _from_job(self, text: str, path: str):
-        self.wake_signals.notice.emit(text)  # called on the job's thread: hop to the GUI thread
+    def _from_job(self, text: str, path: str, origin: str = ""):
+        self.wake_signals.notice.emit(text, origin)  # called on the job's thread: hop to the GUI thread
 
-    def _notice(self, text: str):
+    def _notice(self, text: str, origin: str = ""):
+        if origin and origin != self.conv.id:
+            # Started in another conversation: it goes there, never into this one
+            c = wb_conversations.load(self.s, origin)
+            if c:
+                c.turns.append(("bot", text, "a background job finished"))
+                c.history.append({"role": "assistant", "content": text})
+                try:
+                    wb_conversations.save(self.s, c)
+                except OSError:
+                    pass
+                self.conversations_changed.emit(self.conv.id)
+            self.status(text.split("\n")[0] + (f" (in the conversation “{c.title}”)" if c else ""))
+            return
         self.turns.append(("bot", text, "a background job finished"))
         if self.bot:
             self.bot.history.append({"role": "assistant", "content": text})
@@ -1072,4 +1134,4 @@ class _WakeSignals(QObject):
     command_audio = Signal(object, str)
     heard = Signal(str)
     idle = Signal()
-    notice = Signal(str)
+    notice = Signal(str, str)  # text, the conversation the job was started in

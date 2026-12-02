@@ -213,7 +213,8 @@ def write_lyrics(s: Settings, idea: str, style: str, language: str, seconds: int
 
 
 def make_song(s: Settings, idea: str, style: str = "", language: str = "English", length: str = "Short (≈1 min)",
-              own_lyrics: str = "", online: bool | None = None, emit=lambda m: None) -> wb_create.Made:
+              own_lyrics: str = "", online: bool | None = None, emit=lambda m: None,
+              out_dir=None) -> wb_create.Made:
     ok, why = installed()
     if not ok:
         raise RuntimeError(why)
@@ -243,7 +244,7 @@ def make_song(s: Settings, idea: str, style: str = "", language: str = "English"
     t = time.time()
     with wb_create._lock:
         wav, info = sing(song["style"], song["lyrics"], seconds, language, emit, bpm=bpm)
-    out = wb_create.folder(s, "song") / f"{wb_create._stamp()}-{wb_create._slug(song['title'])}.mp3"
+    out = wb_create.target(s, "song", out_dir) / f"{wb_create._stamp()}-{wb_create._slug(song['title'])}.mp3"
     _to_mp3(wav, out, seconds)
     out.with_suffix(".txt").write_text(f"{song['title']}\n\n{song['lyrics']}\n", encoding="utf-8")
     metas = info.get("metas") or {}

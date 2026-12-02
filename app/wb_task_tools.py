@@ -112,20 +112,24 @@ def research_report(question: str) -> str:
             return None
         return (a.text, a.credit()) if a.text else ("", "Online AI not used: " + "; ".join(a.notes))
 
+    origin = wb_notify.origin()  # the report is told to the conversation that asked for it
+
     def run():
         try:
             _, path = agent.run(question, on_step=lambda m: None, out_dir=out_dir, writer=writer)
         except Exception:  # noqa: BLE001 - nobody waits for this thread: log it, and say so
             print(f"[{datetime.now():%H:%M:%S}] research report failed:", flush=True)
             traceback.print_exc()
-            wb_notify.announce(f"The research report on “{question}” failed; the details are in the log.")
+            wb_notify.announce(f"The research report on “{question}” failed; the details are in the log.",
+                               origin=origin)
             return
         if _on_report:
             _on_report(path)
         import wb_common
         wb_common.open_path(path)
         first = path.read_text(encoding="utf-8").splitlines()[0].lstrip("# ").strip()
-        wb_notify.announce(f"The research report “{first}” is ready and open ({path.name}).", str(path))
+        wb_notify.announce(f"The research report “{first}” is ready and open ({path.name}).", str(path),
+                           origin=origin)
 
     threading.Thread(target=run, name="research", daemon=True).start()
     return "Started the report. It takes a few minutes and opens by itself when it's ready."

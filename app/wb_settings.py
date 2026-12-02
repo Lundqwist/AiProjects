@@ -27,7 +27,11 @@ def _documents() -> Path:
     return Path.home() / "Documents"
 
 
-DATA = _documents() / "AI Workbench"
+# Installed as one folder (e.g. D:\AI Workshop\ with AiProjects, Files and Models side by side): the files and the
+# big video models live next to the program. Otherwise Documents\AI Workbench, as before.
+_BESIDE = ROOT.parent / "Files"
+DATA = _BESIDE if _BESIDE.is_dir() else _documents() / "AI Workbench"
+MODELS_BESIDE = ROOT.parent / "Models"
 
 
 def _promptfoo() -> str:
@@ -81,12 +85,28 @@ class Settings:
     brain_dir: str = str(DATA / "Brain")                  # long-term memory as Markdown (wb_brain.py)
     conversations_dir: str = str(DATA / "Conversations")  # every conversation, one JSON file each (wb_conversations.py)
     jobs_dir: str = str(DATA / "Jobs")                    # the coding team's client jobs (team\jobs.py)
+    movies_dir: str = ""                  # where new movies go ("" = Creations\Movies); any folder or drive
+    movie_folders: list = field(default_factory=list)     # (older) folders movies were saved in
+    save_dirs: dict = field(default_factory=dict)         # kind (image, music, song, story, movie) -> folder for new ones
+    creation_folders: dict = field(default_factory=dict)  # kind -> every other folder one was saved in (Create lists)
+    video_models_dir: str = str(MODELS_BESIDE) if MODELS_BESIDE.is_dir() else ""  # Wan 2.2, LTX-2 ("" = .hf)
+    video_engine: str = "auto"            # auto (best installed), ltx (LTX 2B, fast), wan (Wan 2.2), ltx2 (LTX-2, sound)
 
     # Brain
     brain_in_voice: bool = True       # the assistant can remember and recall, and follows the rules
     brain_in_experts: bool = True     # Experts answers use the rules and related notes (only when answered locally)
     brain_learn_daily: bool = True    # turn repeated corrections into rules once a day
     brain_last_learned: str = ""
+    # "asked": every conversation starts clean; notes and learned rules are only used when you ask
+    # ("remember…", "what do you know about…", "like last time"). "always": related notes join every answer.
+    memory_mode: str = "asked"
+    reopen_last_conversation: bool = False  # start with the conversation open at closing, instead of a new one
+
+    # Movies (wb_movie_studio.py)
+    movie_questions: bool = True      # the producer asks when something important is unclear
+    movie_research: bool = True       # the researcher looks up what the request names on the web
+    movie_dialogue: bool = True       # characters speak with voices of their own
+    movie_effects: bool = True        # sound effects per scene (AudioLDM 2, install-sound-maker.ps1)
 
     # Documents
     top_k: int = 5

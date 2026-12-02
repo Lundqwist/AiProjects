@@ -117,7 +117,7 @@ def update_coding_job(job: str, change: str) -> str:
     return _summary(j) + (("\n\n" + "; ".join(notes)) if notes else "")
 
 
-def _run(job: jobs.Job) -> None:
+def _run(job: jobs.Job, origin: str = "") -> None:
     import wb_notify
     s = _s()
     try:
@@ -136,7 +136,8 @@ def _run(job: jobs.Job) -> None:
 
         out = loop.run_job(s, job, ask_fn=wb_access.ask, on_event=event, open_review=open_review)
         if out.status == "not started":
-            wb_notify.announce(f"The coding job “{job.card().title}” wasn't started: Start wasn't clicked on screen.")
+            wb_notify.announce(f"The coding job “{job.card().title}” wasn't started: Start wasn't clicked on screen.",
+                               origin=origin)
             return
         lines = [f"The coding job “{job.card().title}” is {'done' if out.status == 'done' else 'stopped'}."]
         for st in out.steps:
@@ -144,11 +145,12 @@ def _run(job: jobs.Job) -> None:
             if not st.ok and st.message:
                 lines.append("  " + st.message.splitlines()[0][:200])
         lines.append(f"Branch {job.branch} in {job.repo}. Review it before anything goes to the client: {out.review}")
-        wb_notify.announce("\n".join(lines), out.review)
+        wb_notify.announce("\n".join(lines), out.review, origin=origin)
     except Exception as e:  # noqa: BLE001 - nobody waits for this thread: tell the conversation and the log
         print(f"[{datetime.now():%H:%M:%S}] coding job failed:", flush=True)
         traceback.print_exc()
-        wb_notify.announce(f"The coding job “{job.folder.name}” failed: {type(e).__name__}: {e}. Details in the log.")
+        wb_notify.announce(f"The coding job “{job.folder.name}” failed: {type(e).__name__}: {e}. Details in the log.",
+                           origin=origin)
     finally:
         with _lock:
             _running.update(job=None, thread=None, step="")
@@ -170,10 +172,11 @@ def start_coding_job(job: str = "") -> str:
     card = j.card()
     if not card.steps:
         return "The job card has no steps yet: update_coding_job first."
+    import wb_notify
     with _lock:
         if _running["thread"] is not None:
             return f"A coding job is running ({Path(_running['job']).name}); one at a time."
-        t = threading.Thread(target=_run, args=(j,), name="coding-job", daemon=True)
+        t = threading.Thread(target=_run, args=(j, wb_notify.origin()), name="coding-job", daemon=True)
         _running.update(job=str(j.folder), thread=t, step="waiting for Start on screen")
         t.start()
     q = f" It still has open questions: {'; '.join(card.questions)}." if card.questions else ""

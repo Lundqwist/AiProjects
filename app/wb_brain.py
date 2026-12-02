@@ -585,6 +585,47 @@ def facts_block(hits: list[Hit]) -> str:
 # ---- corrections → rules -----------------------------------------------------------------------
 
 
+VOICE_SYSTEM_ASKED = """You have a long-term memory, the user's "brain", but every conversation starts clean:
+use it only when the user asks you to. When they ask you to remember something, save it with remember.
+Use recall only when they ask about what they told you before ("what do you remember about…", "like last
+time", "check my notes"); never bring in things from other conversations by yourself."""
+
+RECALL_RE = re.compile(r"\b(remember|recall|my notes|my brain|what do you know about (me|my)|you know (that|me)|"
+                       r"(like|as) (last time|before|usual)|told you (before|earlier|last time)|last time|"
+                       r"kom ihåg|minns|mina anteckningar|som (förra gången|vanligt|innan)|förra gången|"
+                       r"vad vet du om mig|jag sa (förut|tidigare)|"
+                       # a question about the user's own life: "What is my dog called?", "Vad heter min katt?"
+                       r"(what|who|where|when)('s| is| are| was| were| do i| did i) my|"
+                       r"(vad|vem|var|när) (heter|är|var|bor) (min|mitt|mina))\b", re.I)
+
+
+def wants_recall(text: str) -> bool:
+    """The user asks for what they told the assistant before: only then is the brain searched."""
+    return bool(RECALL_RE.search(text))
+
+
+def own_rules() -> list[str]:
+    """Only the rules the user wrote under "## My rules" (not those learned from corrections)."""
+    p = root() / "rules.md"
+    if not p.exists():
+        return []
+    text = re.sub(r"<!--.*?-->", "", p.read_text(encoding="utf-8"), flags=re.S)
+    out, mine = [], False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            mine = line[3:].strip().lower() in ("my rules", "mina regler")
+        elif mine and line.startswith(("- ", "* ")) and line[2:].strip():
+            out.append(line[2:].strip())
+    return out
+
+
+def own_context() -> str:
+    rs = own_rules()
+    if not rs:
+        return ""
+    return "\nRules the user has set (always follow them):\n" + "\n".join(f"- {r}" for r in rs)[:2000]
+
+
 REMEMBER_RE = re.compile(r"\b(please )?(remember|note down|make a note|write down|don'?t forget)( that)?\b|"
                          r"\bkom ihåg( att)?\b|\banteckna\b|\bskriv upp\b|\bglöm inte\b", re.I)
 

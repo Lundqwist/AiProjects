@@ -103,12 +103,17 @@ class BrainTab(QWidget):
         self.in_experts.setChecked(settings.brain_in_experts)
         self.learn_daily = QCheckBox("Learn rules from my corrections once a day")
         self.learn_daily.setChecked(settings.brain_learn_daily)
-        for box in (self.in_voice, self.in_experts, self.learn_daily):
+        self.only_asked = QCheckBox("Only when I ask: every conversation starts clean")
+        self.only_asked.setToolTip("On: notes and learned rules are used only when you say “remember…”, "
+                                   "“what do you know about…” or “like last time”; your own rules always apply.\n"
+                                   "Off: related notes join every answer, in every conversation.")
+        self.only_asked.setChecked(settings.memory_mode != "always")
+        for box in (self.in_voice, self.in_experts, self.learn_daily, self.only_asked):
             box.toggled.connect(self._save_options)
         self.learn_btn = QPushButton("Learn rules now")
         self.learn_btn.clicked.connect(self.learn)
         opts = QHBoxLayout()
-        for w in (self.in_voice, self.in_experts, self.learn_daily):
+        for w in (self.in_voice, self.only_asked, self.in_experts, self.learn_daily):
             opts.addWidget(w)
         opts.addStretch()
         opts.addWidget(self.learn_btn)
@@ -271,6 +276,7 @@ class BrainTab(QWidget):
         self.s.brain_in_voice = self.in_voice.isChecked()
         self.s.brain_in_experts = self.in_experts.isChecked()
         self.s.brain_learn_daily = self.learn_daily.isChecked()
+        self.s.memory_mode = "asked" if self.only_asked.isChecked() else "always"
         try:
             self.s.save()
         except OSError:

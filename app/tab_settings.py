@@ -239,11 +239,17 @@ class SettingsTab(QWidget):
         self.code_roots = QLineEdit("; ".join(self.s.code_roots))
         self.voices_dir = PathPicker(self.s.voices_dir)
         self.conversations_dir = PathPicker(self.s.conversations_dir)
+        self.movies_dir = PathPicker(self.s.movies_dir)
+        self.movies_dir.edit.setPlaceholderText("empty = Creations\\Movies (any folder or drive)")
+        self.video_models_dir = PathPicker(self.s.video_models_dir)
+        self.video_models_dir.edit.setPlaceholderText("empty = AiProjects\\.hf\\hub")
         f.addRow("Document database", self.rag_db)
         f.addRow("Invoice inbox", self.invoice_inbox)
         f.addRow("Invoice output", self.invoice_output)
         f.addRow("Research reports", self.reports_dir)
         f.addRow("Pictures, music, stories", self.creations_dir)
+        f.addRow("Movies", self.movies_dir)
+        f.addRow("Video models (Wan 2.2, LTX-2)", self.video_models_dir)
         f.addRow("Work folder (files and code the AI creates)", self.code_projects_dir)
         f.addRow("Code folders the assistant may open", self.code_roots)
         f.addRow("Piper voices", self.voices_dir)
@@ -557,7 +563,8 @@ class SettingsTab(QWidget):
                               (self.invoice_output, s.invoice_output), (self.reports_dir, s.reports_dir),
                               (self.voices_dir, s.voices_dir), (self.eval_dir, s.eval_dir),
                               (self.creations_dir, s.creations_dir), (self.code_projects_dir, s.code_projects_dir),
-                              (self.conversations_dir, s.conversations_dir)):
+                              (self.conversations_dir, s.conversations_dir), (self.movies_dir, s.movies_dir),
+                              (self.video_models_dir, s.video_models_dir)):
             picker.edit.setText(value)
         self._shown_code_dir = s.code_projects_dir
         self.speed.setValue(int(s.speech_speed * 100))
@@ -603,6 +610,7 @@ class SettingsTab(QWidget):
         s.voices_dir, s.eval_dir = self.voices_dir.text(), self.eval_dir.text()
         s.creations_dir, s.code_projects_dir = self.creations_dir.text(), self.code_projects_dir.text()
         s.conversations_dir = self.conversations_dir.text()
+        s.movies_dir, s.video_models_dir = self.movies_dir.text().strip(), self.video_models_dir.text().strip()
         self._shown_code_dir = s.code_projects_dir
         s.code_roots = [r.strip() for r in self.code_roots.text().split(";") if r.strip()]
         s.input_device = self.input_device.currentData()

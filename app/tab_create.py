@@ -68,14 +68,59 @@ class CreatorPage(QWidget):
         split.addWidget(right)
         split.setSizes([260, 840])
 
+        # where new creations of this kind go: any folder or drive, chosen before creating
+        self.save_in = QLabel()
+        self.save_in.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        change = QPushButton("Change folder…")
+        change.setToolTip(f"Save new {wb_create.KIND_WORDS[kind]} in another folder or on another drive")
+        change.clicked.connect(self.pick_folder)
+        default = QPushButton("Default")
+        default.setToolTip(f"Back to {wb_create.default_folder(s, kind)}")
+        default.clicked.connect(lambda: self.set_folder(""))
+        self.save_row = QHBoxLayout()
+        for w in (QLabel("Save in:"), self.save_in, change, default):
+            self.save_row.addWidget(w)
+        self.save_row.addStretch()
+        self._show_folder()
+
         top = QHBoxLayout()
         top.addWidget(self.idea, 1)
         top.addWidget(self.go)
         lay = QVBoxLayout(self)
         lay.addLayout(top)
         lay.addLayout(self.options)
+        lay.addLayout(self.save_row)
         lay.addWidget(self.state)
         lay.addWidget(split, 1)
+
+    # ---- where new creations go ---------------------------------------------------------------------
+    def _show_folder(self):
+        self.save_in.setText(f"<b>{wb_create.folder(self.s, self.kind)}</b>")
+        self.save_in.setToolTip(f"New {wb_create.KIND_WORDS[self.kind]} are saved here; older ones in other "
+                                "folders stay in the list")
+
+    def pick_folder(self):
+        from PySide6.QtWidgets import QFileDialog
+        d = QFileDialog.getExistingDirectory(self, f"Save {wb_create.KIND_WORDS[self.kind]} in",
+                                             str(wb_create.folder(self.s, self.kind)))
+        if d:
+            self.set_folder(d)
+
+    def set_folder(self, path: str):
+        if path:
+            p, why = wb_create.check_folder(path)
+            if not p:
+                self.state.setText(f"<span style='color:#ff8a80'>Can't save there: {why}</span>")
+                return
+            path = str(p)
+        wb_create.set_folder(self.s, self.kind, path)
+        try:
+            self.s.save()
+        except OSError:
+            pass
+        self._show_folder()
+        self.refresh()
+        self.state.setText(f"New {wb_create.KIND_WORDS[self.kind]} are saved in {wb_create.folder(self.s, self.kind)}")
 
     # subclasses: make_view, show_content, work
     def make_view(self) -> QWidget:
@@ -84,7 +129,8 @@ class CreatorPage(QWidget):
     def refresh(self, select: Path | None = None):
         self.gallery.blockSignals(True)
         self.gallery.clear()
-        for p in sorted(wb_create.folder(self.s, self.kind).glob(SUFFIX[self.kind]), reverse=True):
+        found = [p for d in wb_create.folders(self.s, self.kind) for p in d.glob(SUFFIX[self.kind])]
+        for p in sorted(found, key=lambda p: p.name, reverse=True):  # names start with the date and time
             rec = wb_create.load_record(p)
             item = QListWidgetItem(f"{p.stem[:8]} {p.stem[9:11]}:{p.stem[11:13]}  {(rec.request if rec else p.stem)[:60]}")
             item.setData(Qt.UserRole, str(p))
@@ -324,6 +370,13 @@ class MoviePage(PlayerMixin, CreatorPage):
             self.options.addWidget(w)
         self.options.addStretch()
 
+        self.engine = QComboBox()
+        self.engine.setToolTip("Which video model animates the scenes (Settings → Folders → Video models)")
+        self.save_row.addWidget(QLabel("Animation:"))
+        self.save_row.addWidget(self.engine)
+        self._fill_engines()
+        self.engine.currentIndexChanged.connect(self._engine_chosen)
+
         # on/off switches in a row of their own
         import wb_video
         has_video, why = wb_video.installed()
@@ -332,16 +385,27 @@ class MoviePage(PlayerMixin, CreatorPage):
         self.subs = _Toggle("Subtitles", True, "The narration as text at the bottom of the picture "
                             "(a silent film always shows its title cards)")
         self.music = _Toggle("Music", True, "Background music by MusicGen under the whole film")
-        self.moving = _Toggle("Moving scenes", has_video,
-                              "LTX-Video animates each painted scene: real motion, about a minute per scene. "
-                              "Off: the pictures get slow camera moves instead (fast)." if has_video else why)
-        self.moving.setEnabled(has_video)
+        # Every movie is animated (the characters act); stills with voices over them are not a movie, so
+        # there is no switch for it. Kept as a hidden, always-on toggle for the code that reads it.
+        self.moving = _Toggle("Moving scenes", True, "")
+        self.moving.hide()
+        if not has_video:
+            self.go.setEnabled(False)
+            self.go.setToolTip(why)
+        self.voices = _Toggle("Character voices", s.movie_dialogue,
+                              "The characters speak their lines, each with a voice of their own")
+        self.effects = _Toggle("Sound effects", s.movie_effects,
+                               "Ambience and sound effects for every scene by AudioLDM 2 on this PC "
+                               "(install it with install-sound-maker.ps1)")
+        self.lookup = _Toggle("Look it up on the web", s.movie_research,
+                              "Search the web for what the idea names (a game, a creature, a place) so the "
+                              "screenplay gets the looks and sounds right")
         self.review = _Toggle("Check the screenplay first", True,
                               "Write the screenplay, let you read and change it, and film it when you say so")
         self.review.toggled.connect(lambda on: self.go.setText("Write screenplay" if on else "Create"))
         self.go.setText("Write screenplay")
         toggles = QHBoxLayout()
-        for w in (self.narration, self.subs, self.music, self.moving, self.review):
+        for w in (self.narration, self.voices, self.effects, self.music, self.subs, self.lookup, self.review):
             toggles.addWidget(w)
         toggles.addStretch()
         self.layout().insertLayout(2, toggles)
@@ -376,8 +440,10 @@ class MoviePage(PlayerMixin, CreatorPage):
 
     NOTE = ("<b>The screenplay.</b> Change anything you like, then <b>Film it</b>: the title, <i>Silent: yes</i> "
             "for a silent film, the setting and look, the characters (<i>Character: Name | how they look</i>; "
-            "the looks go into every picture), and per scene <i>Who</i>, <i>Picture</i> (what is painted), "
-            "<i>Motion</i> (what moves) and <i>Narration</i>. Remove a scene by deleting its lines, add one with "
+            "the looks go into every picture; add <i>| male</i>, <i>| girl</i>, <i>| creature</i>… for the voice), "
+            "and per scene <i>Who</i>, <i>Picture</i> (what is painted), <i>Motion</i> (what moves), "
+            "<i>Narration</i>, <i>Line: Name | what they say</i> (dialogue, one per line) and <i>Sounds</i> "
+            "(what is heard). Remove a scene by deleting its lines, add one with "
             "a new <i>Scene</i> line. What the writer took from your request: {wishes}")
 
     def create(self):
@@ -406,7 +472,8 @@ class MoviePage(PlayerMixin, CreatorPage):
 
         run_in_background(lambda i, emit: wb_movie.write_screenplay(
             self.s, i, self.length.currentText(), self.look.currentText(), self.language.currentText(),
-            online=True if self.online.isChecked() else None, emit=emit),
+            online=True if self.online.isChecked() else None, emit=emit, dialogue=self.voices.isChecked(),
+            research=self.lookup.isChecked()),
             idea, on_progress=self.state.setText, on_result=written,
             on_error=lambda e: self.state.setText(f"<span style='color:#ff8a80'>Error: {e}</span>"),
             on_done=finished)
@@ -427,6 +494,31 @@ class MoviePage(PlayerMixin, CreatorPage):
         self._close_play()
         super().create()  # films it: work() picks up _film_play
 
+    # ---- which model animates it -------------------------------------------------------------------
+    def _fill_engines(self):
+        import wb_video
+        self.engine.blockSignals(True)
+        self.engine.clear()
+        import dataclasses
+        best = wb_video.engine_of(dataclasses.replace(self.s, video_engine="auto"))
+        self.engine.addItem(f"Best installed ({best.label})", "auto")
+        self.engine.setItemData(0, "LTX-2 if installed, then Wan 2.2, then LTX-Video 2B", Qt.ToolTipRole)
+        for key, e in wb_video.ENGINES.items():
+            ok, why = wb_video.installed(key, self.s)
+            self.engine.addItem(e.label + ("" if ok else " (not installed)"), key)
+            self.engine.model().item(self.engine.count() - 1).setEnabled(ok)
+            self.engine.setItemData(self.engine.count() - 1, e.about if ok else why, Qt.ToolTipRole)
+        i = self.engine.findData(self.s.video_engine)
+        self.engine.setCurrentIndex(max(i, 0))
+        self.engine.blockSignals(False)
+
+    def _engine_chosen(self):
+        self.s.video_engine = self.engine.currentData() or "auto"
+        try:
+            self.s.save()
+        except OSError:
+            pass
+
     def _close_play(self):
         self.play_box.hide()
         if not self.busy:
@@ -441,7 +533,9 @@ class MoviePage(PlayerMixin, CreatorPage):
         d = rec.details if rec else {}
         scenes = "\n".join(f"{i}. {sc.get('narration', '')}" for i, sc in enumerate(d.get("scenes", []), 1))
         self.info.setMarkdown(f"## {d.get('title', path.stem)}\n\n{d.get('style', '')} · {d.get('language', '')} · "
-                              f"{d.get('seconds', '?')} s · voice {d.get('voice', '?')}\n\n{scenes}\n\n"
+                              f"{d.get('seconds', '?')} s · narrator {d.get('voice', '?')}"
+                              + (f" · {len(d['cast'])} character voices" if d.get("cast") else "")
+                              + (" · sound effects" if d.get("effects") else "") + f"\n\n{scenes}\n\n"
                               f"Scene pictures, narration and subtitles: folder *{d.get('folder', '')}*")
 
     def work(self, idea, emit):
@@ -450,7 +544,9 @@ class MoviePage(PlayerMixin, CreatorPage):
         return wb_movie.make_movie(self.s, idea, self.length.currentText(), self.look.currentText(),
                                    self.language.currentText(), self.subs.isChecked(), self.music.isChecked(),
                                    online=True if self.online.isChecked() else None, emit=emit,
-                                   moving=self.moving.isChecked(), play=play, narration=self.narration.isChecked())
+                                   moving=self.moving.isChecked(), play=play, narration=self.narration.isChecked(),
+                                   dialogue=self.voices.isChecked(), effects=self.effects.isChecked(),
+                                   research=self.lookup.isChecked())
 
 
 class StoryPage(CreatorPage):

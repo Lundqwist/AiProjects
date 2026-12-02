@@ -12,4 +12,6 @@ safetensors>=0.6
 scipy>=1.15
 imageio-ffmpeg>=0.6   # ffmpeg for Create -> Movie and the Song MP3s
 sentencepiece>=0.2    # T5 tokenizer of LTX-Video (moving movie scenes; model: install-video-maker.ps1)
+ftfy>=6.3             # prompt cleaning in Wan 2.2's pipeline (model: install-video-models.ps1)
+peft>=0.17            # fuses LTX-2's 8-step distilled LoRA (model: install-video-models.ps1)
 # Songs with singing (Create -> Song) use ACE-Step 1.5 in its own environment: install-song-maker.ps1
